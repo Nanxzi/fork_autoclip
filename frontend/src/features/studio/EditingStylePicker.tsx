@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Modal } from 'antd'
 import { getLocale, t } from '../../i18n'
+import { useFlag } from '../../analytics/flags'
 import { telemetryId } from '../../analytics/workflow'
 import { trackTemplateOverride, trackTemplatePickerShown, trackTemplatePreviewFailed, trackTemplatePreviewPlayed, trackTemplateRestore } from '../../analytics/studio'
 import { requestStyleRecommendation } from './editingStyleClient'
@@ -11,9 +12,10 @@ import {
   type BuiltinTemplateChoice, type EditingStyle, type HtmlTemplateChoice,
 } from './editingStyle'
 import {
-  installRemoteTemplate, resolveLocalizedCopy, syncTemplateCatalog, uninstallUserTemplate, useTemplateCatalog,
+  exportTemplateUrl, importLocalTemplateArchive, installRemoteTemplate, resolveLocalizedCopy, syncTemplateCatalog, uninstallUserTemplate, updateTemplateVars, useTemplateCatalog,
   type TemplateCatalogItem,
 } from './templateCatalogClient'
+import TemplateCloneModal from './TemplateCloneModal'
 
 type InputKind = 'mouse' | 'keyboard'
 type Trigger = 'hover' | 'focus' | 'keyboard' | 'button' | 'select'
@@ -55,6 +57,7 @@ const CATEGORY_ORDER = ['gaming', 'interview', 'knowledge', 'general'] as const
 
 function categoryLabel(cat: string): string {
   if (cat === 'all') return t('editing_style.category.all')
+  if (cat === 'mine') return t('editing_style.category.mine')
   if (cat === 'gaming') return t('editing_style.category.gaming')
   if (cat === 'interview') return t('editing_style.category.interview')
   if (cat === 'knowledge') return t('editing_style.category.knowledge')
@@ -86,11 +89,42 @@ export default function EditingStylePicker({
   const [catalogError, setCatalogError] = useState<string | null>(null)
   const [activeCategory, setActiveCategory] = useState<string>('all')
   const [galleryOpen, setGalleryOpen] = useState(false)
+  const [cloneOpen, setCloneOpen] = useState(false)
+  const [cloneSeen, setCloneSeen] = useState<boolean>(() => {
+    try { return window.localStorage?.getItem('autoclip.clone_style.seen.v1') === '1' } catch { return false }
+  })
+  const openCloneModal = () => {
+    if (!cloneSeen) {
+      setCloneSeen(true)
+      try { window.localStorage?.setItem('autoclip.clone_style.seen.v1', '1') } catch { /* ignore */ }
+    }
+    setCloneOpen(true)
+  }
+  const clonerEnabled = useFlag('studio_template_cloner_v1') === true
+  const [importing, setImporting] = useState(false)
+  const importInputRef = useRef<HTMLInputElement | null>(null)
+  const [brandKit, setBrandKit] = useState<{ accent_color: string; font_scale: string } | null>(() => {
+    try {
+      const raw = window.localStorage?.getItem('autoclip_brand_kit_v1')
+      if (!raw) return null
+      const parsed = JSON.parse(raw) as { accent_color?: unknown; font_scale?: unknown }
+      if (typeof parsed.accent_color === 'string' && typeof parsed.font_scale === 'string') {
+        return { accent_color: parsed.accent_color.toUpperCase(), font_scale: parsed.font_scale }
+      }
+    } catch { /* ignore storage errors */ }
+    return null
+  })
+  const saveBrandKit = (accentColor: string, fontScale: string) => {
+    const next = { accent_color: accentColor.toUpperCase(), font_scale: fontScale }
+    setBrandKit(next)
+    try { window.localStorage?.setItem('autoclip_brand_kit_v1', JSON.stringify(next)) } catch { /* ignore */ }
+  }
   const [canPrev, setCanPrev] = useState(false)
   const [canNext, setCanNext] = useState(false)
   const rowRef = useRef<HTMLDivElement | null>(null)
   const locale = getLocale()
   const itemById = new Map<string, TemplateCatalogItem>(catalogItems.map(item => [item.id, item]))
+  const hasMine = useMemo(() => installed.some(item => item.source === 'installed'), [installed])
   const categories = useMemo(() => {
     const present = new Set<string>()
     for (const item of [...installed, ...remote]) present.add(itemCategory(item))
@@ -98,10 +132,15 @@ export default function EditingStylePicker({
       ...CATEGORY_ORDER.filter(cat => present.has(cat)),
       ...Array.from(present).filter(cat => !(CATEGORY_ORDER as readonly string[]).includes(cat)).sort(),
     ]
-    return ordered.length > 1 ? ['all', ...ordered] : []
-  }, [installed, remote])
+    const list = ordered.length > 1 ? ['all', ...(hasMine ? ['mine'] : []), ...ordered] : []
+    return list
+  }, [installed, remote, hasMine])
   const visibleAll = useMemo(
-    () => activeCategory === 'all' ? catalogItems : catalogItems.filter(item => itemCategory(item) === activeCategory),
+    () => activeCategory === 'all'
+      ? catalogItems
+      : activeCategory === 'mine'
+        ? catalogItems.filter(item => item.source === 'installed')
+        : catalogItems.filter(item => itemCategory(item) === activeCategory),
     [catalogItems, activeCategory],
   )
   const totalCount = catalogItems.length
@@ -442,6 +481,21 @@ export default function EditingStylePicker({
     }
   }
 
+  const onImportZip = async (file: File | null | undefined) => {
+    if (!file || importing || disabled) return
+    setImporting(true)
+    setCatalogError(null)
+    try {
+      const res = await importLocalTemplateArchive(file)
+      if (res.installed) choose(res.installed, 'mouse')
+    } catch {
+      setCatalogError(t('editing_style.install_failed'))
+    } finally {
+      setImporting(false)
+      if (importInputRef.current) importInputRef.current.value = ''
+    }
+  }
+
   const onCardKey = (id: EditingStyle, event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
@@ -459,7 +513,49 @@ export default function EditingStylePicker({
   if (!sourceKey) {
     return <fieldset className="studio-template-picker studio-style-picker" disabled={disabled}>
       <legend>{t('editing_style.title')}</legend>
-      <p className="studio-muted">{t('editing_style.lead')}</p>
+      <div className="studio-style-toolbar">
+        <p className="studio-muted" style={{ margin: 0 }}>{t('editing_style.lead')}</p>
+        {clonerEnabled ? (
+          <div className="studio-style-toolbar-actions">
+            <button
+              type="button"
+              className="studio-style-all-btn ac-clone-btn-wrap"
+              disabled={disabled}
+              onClick={openCloneModal}
+            >
+              {t('editing_style.clone.btn')}
+              {!cloneSeen ? <span className="ac-clone-new-badge" aria-hidden="true">NEW</span> : null}
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              style={{ display: 'none' }}
+              onChange={e => void onImportZip(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              className="studio-style-all-btn"
+              disabled={disabled || importing}
+              onClick={() => importInputRef.current?.click()}
+            >
+              {importing ? t('editing_style.importing') : t('editing_style.import_zip')}
+            </button>
+          </div>
+        ) : null}
+      </div>
+      {catalogError ? <p className="studio-muted" style={{ marginTop: 6 }}>{catalogError}</p> : null}
+      {clonerEnabled ? (
+        <TemplateCloneModal
+          open={cloneOpen}
+          previewFile={file}
+          onClose={() => setCloneOpen(false)}
+          onSaved={id => {
+            setCloneOpen(false)
+            choose(id, 'mouse')
+          }}
+        />
+      ) : null}
     </fieldset>
   }
 
@@ -483,6 +579,34 @@ export default function EditingStylePicker({
     <div className="studio-style-toolbar">
       <p className="studio-muted" style={{ margin: 0 }}>{t('editing_style.lead_ready')}</p>
       <div className="studio-style-toolbar-actions">
+        {clonerEnabled ? (
+          <>
+            <button
+              type="button"
+              className="studio-style-all-btn ac-clone-btn-wrap"
+              disabled={disabled}
+              onClick={openCloneModal}
+            >
+              {t('editing_style.clone.btn')}
+              {!cloneSeen ? <span className="ac-clone-new-badge" aria-hidden="true">NEW</span> : null}
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              style={{ display: 'none' }}
+              onChange={e => void onImportZip(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              className="studio-style-all-btn"
+              disabled={disabled || importing}
+              onClick={() => importInputRef.current?.click()}
+            >
+              {importing ? t('editing_style.importing') : t('editing_style.import_zip')}
+            </button>
+          </>
+        ) : null}
         {totalCount > 5 ? (
           <button
             type="button"
@@ -642,7 +766,6 @@ export default function EditingStylePicker({
             ) : item.badge ? (
               <span className="studio-style-badge">{item.badge.toUpperCase()}</span>
             ) : null}
-            {item.removable ? <button type="button" className="studio-style-remove-btn" title={t('editing_style.uninstall')} aria-label={t('editing_style.uninstall')} onClick={event => { event.stopPropagation(); void onUninstall(id) }}>×</button> : null}
             {item.update_available ? <button type="button" className="studio-style-preview-btn" onClick={event => { event.stopPropagation(); void onInstallRemote(id) }}>{installingId === id ? t('editing_style.installing') : t('editing_style.update')}</button> : null}
             <span className={`studio-style-radio${on ? ' is-on' : ''}`} aria-hidden="true">{on ? '✓' : ''}</span>
             <span className="studio-style-mark" aria-hidden="true">{t('editing_style.preview_mark')}</span>
@@ -745,6 +868,112 @@ export default function EditingStylePicker({
         })}
       </div>
     </Modal>
+    {clonerEnabled ? (
+      <TemplateCloneModal
+        open={cloneOpen}
+        previewFile={file}
+        onClose={() => setCloneOpen(false)}
+        onSaved={id => {
+          setCloneOpen(false)
+          chooseFromGallery(id)
+        }}
+      />
+    ) : null}
+    {clonerEnabled && (() => {
+      const selItem = itemById.get(selected)
+      const vars = selItem?.variables || []
+      if (!selItem || (!vars.length && selItem.source !== 'installed')) return null
+      const cur = selItem.user_vars || {}
+      const accent = String(cur.accent_color || vars.find(v => v.key === 'accent_color')?.default || '#FFE548').toUpperCase()
+      const fontScale = String(cur.font_scale || vars.find(v => v.key === 'font_scale')?.default || 'M')
+      const depthVal = Boolean(cur.depth_enabled ?? vars.find(v => v.key === 'depth_enabled')?.default ?? false)
+      return (
+        <div className="ac-clone-var-cell" style={{ marginTop: 10, padding: '8px 14px', flexWrap: 'wrap', gap: 14 }}>
+          {vars.some(v => v.key === 'accent_color') ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>{t('editing_style.clone.accent')}</span>
+              <div className="ac-clone-swatches">
+                {(['#FFE548', '#34D399', '#2D6BFF', '#FF4D4F'] as const).map(hex => (
+                  <button
+                    key={hex}
+                    type="button"
+                    className={`ac-clone-sw${accent === hex ? ' is-on' : ''}`}
+                    style={{ background: hex }}
+                    onClick={() => void updateTemplateVars(selItem.id, { ...cur, accent_color: hex })}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {vars.some(v => v.key === 'font_scale') ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>{t('editing_style.clone.font_size')}</span>
+              <div className="ac-clone-seg">
+                {(['S', 'M', 'L'] as const).map(sz => (
+                  <button
+                    key={sz}
+                    type="button"
+                    className={fontScale === sz ? 'is-on' : ''}
+                    onClick={() => void updateTemplateVars(selItem.id, { ...cur, font_scale: sz })}
+                  >
+                    {sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {vars.some(v => v.key === 'depth_enabled') ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>{t('editing_style.clone.depth')}</span>
+              <button
+                type="button"
+                className={`ac-clone-toggle${depthVal ? ' is-on' : ''}`}
+                onClick={() => void updateTemplateVars(selItem.id, { ...cur, depth_enabled: !depthVal })}
+              />
+            </div>
+          ) : null}
+          {vars.some(v => v.key === 'accent_color') ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {brandKit && (brandKit.accent_color !== accent || brandKit.font_scale !== fontScale) ? (
+                <button
+                  type="button"
+                  className="ac-clone-pill"
+                  style={{ height: 26, fontSize: 11.5 }}
+                  onClick={() => void updateTemplateVars(selItem.id, { ...cur, accent_color: brandKit.accent_color, font_scale: brandKit.font_scale })}
+                >
+                  {t('editing_style.brand_kit_apply')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ac-clone-pill"
+                style={{ height: 26, fontSize: 11.5 }}
+                onClick={() => saveBrandKit(accent, fontScale)}
+              >
+                {t('editing_style.brand_kit_save')}
+              </button>
+            </div>
+          ) : null}
+          {selItem.source === 'installed' ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
+              <a className="ac-clone-pill" style={{ height: 26, fontSize: 11.5, textDecoration: 'none' }} href={exportTemplateUrl(selItem.id)} download>
+                {t('editing_style.export')}
+              </a>
+              {selItem.removable ? (
+                <button
+                  type="button"
+                  className="ac-clone-pill"
+                  style={{ height: 26, fontSize: 11.5 }}
+                  onClick={() => void onUninstall(selItem.id)}
+                >
+                  {t('editing_style.uninstall')}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )
+    })()}
     <div className="studio-style-why" aria-live="polite">
       {catalogError ? <span>{catalogError}</span> : loading ? <span className="studio-style-why-wait">{t('editing_style.analyzing')}</span> : overridden && recommendation ? <>
         <b>{t('editing_style.override', { style: styleName(manual), recommended: styleName(recommendation.template) })}</b>

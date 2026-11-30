@@ -34,6 +34,8 @@
 <p>
   <a href="https://zhouxiaoka.github.io/autoclip_intro/"><strong>เว็บไซต์</strong></a>
   &nbsp;&middot;&nbsp;
+  <a href="https://docs.autoclip.tv"><strong>เอกสาร</strong></a>
+  &nbsp;&middot;&nbsp;
   <a href="https://github.com/zhouxiaoka/autoclip/releases/latest"><strong>ดาวน์โหลด</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://zhouxiaoka.github.io/autoclip_intro/features/game-streams/"><strong>รีเพลย์ไลฟ์ (v1.6)</strong></a>
@@ -291,6 +293,7 @@
 
 ```bash
 uvx autoclip-mcp
+pip install autoclip-mcp
 npx skills add zhouxiaoka/autoclip
 
 autoclip --version
@@ -310,6 +313,8 @@ python -m pip install --force-reinstall --no-deps autoclip_mcp-*-py3-none-any.wh
 # Or install from source
 python -m pip install --no-deps .
 ```
+
+คงชื่อไฟล์ `.whl` เดิมไว้เมื่อติดตั้งแบบออฟไลน์ (อย่าย่อหรือเปลี่ยนชื่อ ไม่เช่นนั้น `pip` จะแจ้ง `Invalid wheel filename`)
 
 หากต้องการสร้างแพ็กเกจ MCPB บนเครื่องโดยไม่เผยแพร่ ให้รัน `python scripts/pack_mcpb.py` (ห้ามรัน `smithery mcp publish` โดยอัตโนมัติ)
 

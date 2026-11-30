@@ -34,7 +34,11 @@
 <p>
   <a href="https://zhouxiaoka.github.io/autoclip_intro/"><strong>Website</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/templates/"><strong>Template Gallery (34)</strong></a>
+  <a href="https://docs.autoclip.tv"><strong>Docs</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://zhouxiaoka.github.io/autoclip_intro/features/style-cloner/"><strong>AI Style Cloner (New)</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://zhouxiaoka.github.io/autoclip_intro/templates/"><strong>Template Gallery (36)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/zhouxiaoka/autoclip/releases/latest"><strong>Download</strong></a>
   &nbsp;&middot;&nbsp;
@@ -95,12 +99,30 @@ Drop in a link, local video, or **live stream replay** — AutoClip finds the be
 
 | Feature | Details |
 | :--- | :--- |
+| **✦ AI Style Cloner (`v1.6`)** | **Clone once, Clip forever** — drop any viral Short/Reel reference clip into the app to extract its typography, palette, motion, and 3D depth into a reusable `.zip` template pack in ~60s. Preview on your own footage, tweak brand colors/scale live, save your **Brand Kit**, and share `.zip` packs in one click. **[Explore AI Style Cloner →](https://zhouxiaoka.github.io/autoclip_intro/features/style-cloner/)** |
+| **36-Template Studio & GSAP Motion** | 5 built-in + **31 hot-updatable viral templates** (including **14 Brand-Variable flagships**, **5 local ONNX 3-layer 3D depth templates** where giant typography passes behind the speaker at 119 FPS on CPU, and **2 GSAP motion flagships** `kinetic_slam_pro` & `cinema_card_motion`). Browse the live **[Template Gallery](https://zhouxiaoka.github.io/autoclip_intro/templates/)**. |
 | **6 Live Replay Sources** | Dedicated **Live Replay** tab supporting **OBS Studio, Twitch, YouTube, Kick, Discord, and local recordings**. |
 | **OBS Auto-Capture** | Connect OBS WebSocket (`4455`), trim losslessly (`-c copy`), and auto-queue clips right after you end stream. |
 | **Game Highlights** | Generalized highlight detection supporting **8s+** standalone plays with tighter vision/OCR budgets. |
 | **One-Click Repurpose** | Unified playable clip cards — switch target platforms in one click without losing previous exports. |
-| **34-Template Studio & 3D Depth** | 5 built-in + **29 hot-updatable viral templates** (editorial serif, cinema letterbox, magenta beat cut, red list hook, KPI stats, karaoke pill, and **5 local ONNX 3-layer 3D depth templates** where giant typography passes cleanly behind the speaker at 119 FPS on CPU). Browse the live **[Template Gallery](https://zhouxiaoka.github.io/autoclip_intro/templates/)** or clone any reference video via `skills/template-cloner`. |
 | **20 Languages** | Full desktop UI, tray menus, and docs in 20 languages (`+ it, pl, th, nl, uk, hi, ar`) with Arabic RTL support. |
+
+### ✦ AI Style Cloner & Brand-Variable Studio
+
+> **Clone once, Clip forever.** Turn any viral Short or Reel you love into your own reusable local template — then apply your brand color and typography across every future clip automatically. **[See live showcase & Golden Cases →](https://zhouxiaoka.github.io/autoclip_intro/features/style-cloner/)**
+
+<table width="100%">
+<tr>
+<td align="center" valign="top" width="52%">
+<img src="docs/images/v1.6/style-cloner-bar.png" alt="AutoClip Style Picker with Brand Variables, Clone Style, and Zip Import"><br>
+<em>36 Templates · Live Brand Color / Scale / 3D Depth · One-click ✦ Clone Style &amp; .zip Import</em>
+</td>
+<td align="center" valign="top" width="48%">
+<img src="docs/images/v1.6/style-cloner-modal.png" alt="AutoClip AI Style Cloner Modal"><br>
+<em>Drop any reference clip → Preview on your own footage → Save &amp; share as .zip</em>
+</td>
+</tr>
+</table>
 
 <details>
 <summary>📸 Inside the App (5 screenshots)</summary>
@@ -296,12 +318,15 @@ Let AI coding agents clip videos directly from your terminal (`claude mcp add au
 
 ```bash
 uvx autoclip-mcp
+pip install autoclip-mcp
 npx skills add zhouxiaoka/autoclip
 
 autoclip --version
 autoclip produce talk.mp4 --srt talk.srt --platform tiktok --portrait-style podcast --json
 autoclip outputs PROJECT_ID --export-kits
 ```
+
+An agent-agnostic [plugin marketplace](.agents/plugins/marketplace.json) registers the [`autoclip`](skills/autoclip/SKILL.md) and [`template-cloner`](skills/template-cloner/SKILL.md) skills plus an [`.mcp.json`](.mcp.json) that starts `uvx autoclip-mcp` and forwards `AUTOCLIP_API_KEY` from the environment (leave it unset if the desktop app already has a model key or when using the zero-key split workflow). Codex and Claude Code manifests live at the repository root. Codex: `codex plugin marketplace add zhouxiaoka/autoclip`, then `codex plugin add autoclip@autoclip` (first `uvx` startup can exceed the default 10s timeout; the bundled config sets `startup_timeout_sec` to 120). Claude Code: `/plugin marketplace add zhouxiaoka/autoclip`, then install the `autoclip` plugin.
 
 <details>
 <summary>Offline wheel, source install &amp; MCPB packaging</summary>
@@ -315,6 +340,8 @@ python -m pip install --force-reinstall --no-deps autoclip_mcp-*-py3-none-any.wh
 # Or install from source
 python -m pip install --no-deps .
 ```
+
+Keep the original `.whl` filename when installing offline (do not shorten or rename it, or `pip` will report `Invalid wheel filename`).
 
 To build a local MCPB bundle without publishing, run `python scripts/pack_mcpb.py` (never run `smithery mcp publish` automatically).
 

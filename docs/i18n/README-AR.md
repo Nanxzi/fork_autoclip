@@ -34,6 +34,8 @@
 <p>
   <a href="https://zhouxiaoka.github.io/autoclip_intro/"><strong>الموقع الرسمي</strong></a>
   &nbsp;&middot;&nbsp;
+  <a href="https://docs.autoclip.tv"><strong>التوثيق</strong></a>
+  &nbsp;&middot;&nbsp;
   <a href="https://github.com/zhouxiaoka/autoclip/releases/latest"><strong>التنزيل</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://zhouxiaoka.github.io/autoclip_intro/features/game-streams/"><strong>إعادات البث المباشر (v1.6)</strong></a>
@@ -291,6 +293,7 @@
 
 ```bash
 uvx autoclip-mcp
+pip install autoclip-mcp
 npx skills add zhouxiaoka/autoclip
 
 autoclip --version
@@ -310,6 +313,8 @@ python -m pip install --force-reinstall --no-deps autoclip_mcp-*-py3-none-any.wh
 # Or install from source
 python -m pip install --no-deps .
 ```
+
+احتفظ باسم ملف `.whl` الأصلي عند التثبيت دون اتصال (لا تقصّره أو تغيّر اسمه وإلا سيعرض `pip` خطأ `Invalid wheel filename`).
 
 لبناء حزمة MCPB محليًا دون نشرها، شغّل `python scripts/pack_mcpb.py` (لا تشغّل `smithery mcp publish` تلقائيًا أبدًا).
 

@@ -286,21 +286,40 @@ def _chat_headers(api_key: str, options=None):
     return merge_headers({**auth, 'Content-Type': 'application/json'}, custom)
 
 
-def _has_reasoning_output(payload: Any) -> bool:
-    """True when a 200 completion spent its token budget on reasoning/thinking before visible content."""
+def _has_reasoning_text(payload: Any) -> bool:
+    """True when a 200 completion contains non-empty reasoning/thinking text in choices[0].message."""
     if not isinstance(payload, dict):
         return False
     choices = payload.get('choices')
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return False
-    choice = choices[0]
-    message = choice.get('message')
+    message = choices[0].get('message')
     if isinstance(message, dict):
         for field_name in ('reasoning_content', 'reasoning', 'thought'):
             val = message.get(field_name)
             if isinstance(val, str) and val.strip():
                 return True
-    return str(choice.get('finish_reason') or '').lower() in ('length', 'max_tokens', 'max_output_tokens')
+    return False
+
+
+def _has_reasoning_output(payload: Any) -> bool:
+    """True when a 200 completion spent its token budget on reasoning/thinking before visible content."""
+    if _has_reasoning_text(payload):
+        return True
+    if not isinstance(payload, dict):
+        return False
+    choices = payload.get('choices')
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return False
+    return str(choices[0].get('finish_reason') or '').lower() in ('length', 'max_tokens', 'max_output_tokens')
+
+
+def _rejects_probe_thinking_400(text: str) -> bool:
+    blob = (text or '').lower()
+    return any(
+        token in blob
+        for token in ('enable_thinking', 'thinking', 'think', 'extra_body', 'unrecognized', 'unknown parameter', 'unknown field', 'unsupported')
+    )
 
 
 def _stream_only_400(text: str) -> bool:
@@ -340,6 +359,7 @@ def _sse_completion_text(text: str) -> str:
 def _probe(base: str, api_key: str, model: str, provider: str = 'compatible', *, options=None) -> Optional[ClassifiedUpstreamError]:
     import httpx
     from backend.core.llm_providers import (
+        _ollama_thinking_chat_kwargs,
         asks_for_max_completion_tokens,
         guarded_chat_kwargs,
         http_chat_body,
@@ -350,11 +370,11 @@ def _probe(base: str, api_key: str, model: str, provider: str = 'compatible', *,
     from backend.core.upstream_errors import symbolic_error_code
     tokens = PROBE_REASONING_MAX_TOKENS if uses_max_completion_tokens(model, base) else PROBE_MAX_TOKENS
     from backend.core.custom_request_options import apply_chat_options
-    payload = http_chat_body(token_param_kwargs(model, base, guarded_chat_kwargs(base, apply_chat_options({
+    payload = http_chat_body(token_param_kwargs(model, base, _ollama_thinking_chat_kwargs(base, guarded_chat_kwargs(base, apply_chat_options({
         'model': model,
         'messages': [{'role': 'user', 'content': 'ok'}],
         'max_tokens': tokens,
-    }, options or {}))))
+    }, options or {})))))
     # Hosts such as APIMart default to text/event-stream unless this is false.
     payload['stream'] = False
     url = base.rstrip('/') + '/chat/completions'
@@ -371,6 +391,14 @@ def _probe(base: str, api_key: str, model: str, provider: str = 'compatible', *,
         nonlocal payload, stream_retried
         with httpx.Client(timeout=probe_timeout, trust_env=trust_env) as client:
             resp = client.post(url, json=payload, headers=headers)
+            # Older local servers (Ollama / LM Studio) or strict relays may reject thinking flags with HTTP 400.
+            if (
+                resp.status_code == 400
+                and any(key in payload for key in ('think', 'enable_thinking', 'thinking'))
+                and _rejects_probe_thinking_400(resp.text or '')
+            ):
+                payload = {k: v for k, v in payload.items() if k not in ('think', 'enable_thinking', 'thinking')}
+                resp = client.post(url, json=payload, headers=headers)
             # Relay / Azure / OpenRouter models that require max_completion_tokens on HTTP 400.
             if resp.status_code == 400 and 'max_tokens' in payload and asks_for_max_completion_tokens(resp.text or ''):
                 payload = to_max_completion_tokens(payload)
@@ -451,6 +479,10 @@ def _probe(base: str, api_key: str, model: str, provider: str = 'compatible', *,
     except Exception:  # noqa: BLE001 - non-JSON 2xx is not a completion
         return _with_detail(_as_type(UpstreamErrorType.UNKNOWN), status, upstream_code=upstream)
     if not _non_stream_completion(parsed):
+        # A genuine 200 completion that emitted reasoning text after the expanded probe budget
+        # proves endpoint connectivity and model execution even when visible content was truncated.
+        if _has_reasoning_text(parsed):
+            return None
         # Some gateways return HTTP 200 with an error envelope and no choices.
         classified = _classify(None, text[:4000])
         if classified.error_type is UpstreamErrorType.UNKNOWN:
@@ -544,14 +576,91 @@ def validate_connection(
             )
     resolved = ai_models.resolve_secret(connection, ai_models.for_editing())
     result = _validate_resolved(resolved, model, purpose=purpose)
-    result.empty_key = not (resolved.api_key or '').strip()
+    result.empty_key = False if resolved.provider == 'chatgpt_subscription' else not (resolved.api_key or '').strip()
     return _local_service_down(result, result.normalized_base_url)
+
+
+def _validate_chatgpt_subscription(
+    resolved: ai_models.Connection,
+    model: str,
+    *,
+    purpose: Literal['analysis', 'cover', 'transcription'] = 'analysis',
+) -> ValidationResult:
+    from backend.core.openai_responses_transport import (
+        ResponsesTransportError,
+        call_responses_stream,
+        probe_vision_support,
+    )
+    from backend.services import chatgpt_siwc
+
+    base = chatgpt_siwc.get_config().api_base
+    if purpose in ('cover', 'transcription'):
+        return ValidationResult(
+            ok=False,
+            result='failed',
+            error_type='permission_denied',
+            hint_key='ChatGPT 订阅不支持 AI 生图封面或云端转写，请使用本地转写与默认排版封面，或改用标准 API Key',
+            normalized_base_url=base,
+            base_url_host=_host(base),
+            empty_key=False,
+            probe_kind='quick',
+        )
+    try:
+        items = chatgpt_siwc.list_models(resolved.id)
+        models = [item['id'] for item in items if item.get('id')]
+    except chatgpt_siwc.SIWCError as exc:
+        err_type = (
+            UpstreamErrorType.INSUFFICIENT_QUOTA
+            if exc.code == 'subscription_quota'
+            else UpstreamErrorType.INVALID_KEY
+            if exc.code in ('subscription_reconnect', 'access_denied')
+            else UpstreamErrorType.CONNECTION
+        )
+        return _failed(_as_type(err_type), base, None, [], http_status=exc.http_status)
+
+    selected = (model or '').strip() or (models[0] if models else '')
+    if not selected:
+        return _failed(UpstreamErrorType.MODEL_NOT_FOUND, base, None, models)
+
+    try:
+        call_responses_stream(
+            api_base=base,
+            model=selected,
+            input_messages=[{'role': 'user', 'content': 'Reply OK.'}],
+            token_provider=lambda force: chatgpt_siwc.ensure_access_token(resolved.id, force_refresh=force),
+            timeout=20.0,
+        )
+    except (chatgpt_siwc.SIWCError, ResponsesTransportError) as exc:
+        err_type = (
+            UpstreamErrorType.INSUFFICIENT_QUOTA
+            if exc.code == 'subscription_quota'
+            else UpstreamErrorType.INVALID_KEY
+            if exc.code in ('subscription_reconnect', 'access_denied')
+            else UpstreamErrorType.TIMEOUT
+            if exc.code == 'timeout'
+            else UpstreamErrorType.CONNECTION
+        )
+        return _failed(_as_type(err_type), base, None, models, http_status=exc.http_status)
+
+    # Best-effort 1x1 vision probe; never blocks validation.
+    try:
+        token = chatgpt_siwc.ensure_access_token(resolved.id)
+        probe_vision_support(access_token=token, model=selected, api_base=base, timeout=10.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+    result = _ok(base, None, models)
+    result.validated_model = selected
+    result.empty_key = False
+    return result
 
 
 def _validate_resolved(
     resolved: ai_models.Connection, model: str,
     *, purpose: Literal['analysis', 'cover', 'transcription'] = 'analysis',
 ) -> ValidationResult:
+    if resolved.provider == 'chatgpt_subscription':
+        return _validate_chatgpt_subscription(resolved, model, purpose=purpose)
     hint = hint_provider_for_key(resolved.api_key)
     if hint == resolved.provider:
         hint = None
@@ -667,6 +776,29 @@ def resolve_fetch_base(connection: ai_models.Connection) -> tuple[str, Optional[
 def fetch_list_for_connection(connection: ai_models.Connection, *, http=None) -> AccountModelList:
     """Custom-provider / settings 'fetch list': ``/models`` + preset intersection."""
     resolved = ai_models.resolve_secret(connection, ai_models.for_editing())
+    if resolved.provider == 'chatgpt_subscription':
+        from backend.services import chatgpt_siwc
+        base = chatgpt_siwc.get_config().api_base
+        try:
+            items = chatgpt_siwc.list_models(resolved.id)
+            ids = [item['id'] for item in items if item.get('id')]
+            return AccountModelList(
+                ok=True,
+                source='account',
+                models=ids,
+                recommended={'analysis': ids[:3]} if ids else {},
+                base_url_host=_host(base),
+            )
+        except chatgpt_siwc.SIWCError as exc:
+            from backend.core.provider_model_fetch import FETCH_LIST_FAILED
+            return AccountModelList(
+                ok=False,
+                source='empty',
+                error_type='invalid_key' if exc.code == 'subscription_reconnect' else 'connection',
+                hint_key=exc.message,
+                message_key=FETCH_LIST_FAILED,
+                base_url_host=_host(base),
+            )
     base, pre = resolve_fetch_base(resolved)
     if pre:
         from backend.core.provider_model_fetch import FETCH_LIST_FAILED
@@ -791,9 +923,44 @@ def _response_format_400(text: str) -> bool:
     return any(token in blob for token in ('response_format', 'json_object', 'structured output', 'structured_output'))
 
 
-def _trial_once(base: str, api_key: str, model: str, full_input: str, provider: str = 'compatible', *, options=None) -> dict:
+def _trial_once(base: str, api_key: str, model: str, full_input: str, provider: str = 'compatible', *, options=None, connection_id: str = 'chatgpt_subscription') -> dict:
     """One chat completion for the trial. Returns timing + classification flags."""
     import time
+    if provider == 'chatgpt_subscription':
+        from backend.core.openai_responses_transport import ResponsesTransportError, call_responses_stream
+        from backend.services import chatgpt_siwc
+
+        started = time.monotonic()
+        try:
+            res = call_responses_stream(
+                api_base=base,
+                model=model,
+                input_messages=[{'role': 'user', 'content': full_input}],
+                token_provider=lambda force: chatgpt_siwc.ensure_access_token(connection_id, force_refresh=force),
+                timeout=TRIAL_TIMEOUT,
+            )
+            ms = int((time.monotonic() - started) * 1000)
+            json_ok = _parse_trial_json(res.content)
+            return {
+                'ms': ms,
+                'ok_http': True,
+                'context_error': False,
+                'rate_limited': False,
+                'json_ok': json_ok,
+                'status': 200,
+                'failure_reason': '' if json_ok else 'invalid_json',
+            }
+        except (chatgpt_siwc.SIWCError, ResponsesTransportError) as exc:
+            ms = int((time.monotonic() - started) * 1000)
+            return {
+                'ms': ms,
+                'ok_http': False,
+                'context_error': False,
+                'rate_limited': exc.code == 'subscription_quota' or exc.http_status == 429,
+                'json_ok': False,
+                'status': exc.http_status,
+                'failure_reason': 'timeout' if exc.code == 'timeout' else ('http_error' if exc.http_status else 'connection'),
+            }
     import httpx
     from backend.core.llm_providers import (
         asks_for_max_completion_tokens,
@@ -914,6 +1081,7 @@ def trial_run(
     sleep=None,
     provider: str = 'compatible',
     options=None,
+    connection_id: str = 'chatgpt_subscription',
 ) -> dict:
     """Send the sample SRT through the real outline prompt three times (1s apart).
 
@@ -930,7 +1098,17 @@ def trial_run(
     full_input = f"{prompt}\n\n输入内容：\n{_json.dumps({'text': plain}, ensure_ascii=False)}"
     attempts: list[dict] = []
     for index in range(TRIAL_ATTEMPTS):
-        attempts.append(_trial_once(base, api_key, model, full_input, provider=provider, **({'options': options} if options else {})))
+        attempts.append(
+            _trial_once(
+                base,
+                api_key,
+                model,
+                full_input,
+                provider=provider,
+                connection_id=connection_id,
+                **({'options': options} if options else {}),
+            )
+        )
         if index + 1 < TRIAL_ATTEMPTS:
             sleeper(TRIAL_GAP_SEC)
     latencies = [a['ms'] for a in attempts]
@@ -1004,7 +1182,15 @@ def validate_connection_with_probe(
     from backend.core.custom_request_options import request_options
     options = request_options(resolved)
     trial_model = (result.validated_model or model).strip()
-    trial = trial_run(base, resolved.api_key or '', trial_model, language=language, provider=resolved.provider, **({'options': options} if options else {}))
+    trial = trial_run(
+        base,
+        resolved.api_key or '',
+        trial_model,
+        language=language,
+        provider=resolved.provider,
+        connection_id=resolved.id,
+        **({'options': options} if options else {}),
+    )
     result.probe_kind = 'trial'
     result.trial_context_ok = trial['trial_context_ok']
     result.trial_rate_limited = trial['trial_rate_limited']

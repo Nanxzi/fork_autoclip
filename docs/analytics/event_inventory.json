@@ -243,6 +243,11 @@
         "trial_avg_ms": "integer"
       }
     },
+    "subscription_auth_finished": {
+      "status": "keep",
+      "domain": "provider",
+      "notes": "Sign in with ChatGPT (SIWC) desktop OAuth completion outcome without any email, subject, or token."
+    },
     "asr_readiness_checked": {
       "status": "core",
       "domain": "asr",
@@ -559,6 +564,22 @@
       "domain": "studio"
     },
     "studio_template_render_finished": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_started": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_completed": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_refined": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_saved": {
       "status": "keep",
       "domain": "studio"
     },

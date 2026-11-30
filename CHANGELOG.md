@@ -9,6 +9,46 @@
 
 _（本周尚无改动）_
 
+## [1.6.4] - 2026-11-29
+
+### 要点
+
+#### English
+- Added "✦ Clone Style": drop a reference video or link to clone its editing style with live preview
+- Added 2 new motion templates, plus custom brand colors, font sizes, and 3D depth controls
+- Added Sign in with ChatGPT (Beta) to clip with your existing subscription—no API key needed
+- Improved Japanese & Spanish subtitle layout and fixed Ollama and MiniMax provider connections
+
+#### 中文
+- 新增「✦ 克隆风格」：上传参考视频或链接，一键复刻同款剪辑模板并实拍预览
+- 新增 2 套动效模板，常用模板支持自定义品牌主色、字号与 3D 景深
+- 新增 ChatGPT 订阅免 API Key 登录（Beta），有会员即可直接出片
+- 优化日语与西语等外语字幕排版，修复本地 Ollama 与 MiniMax 连接问题
+
+### What's New
+
+- **In-App "✦ Clone Style" & Template Manager**: Click **✦ Clone Style** in the template picker (including the empty state) and upload a reference video or paste a link to extract its palette, typography, motion, and 3D depth into a reusable template. Render a 3-second live preview on your imported video, iterate with natural-language tweaks, undo changes, and import/export/uninstall `.zip` template packs under **My Templates**.
+- **Brand Kit & 2 Flagship Motion Templates**: Added **Kinetic Slam Pro** (`kinetic_slam_pro`) and **Cinema Card Motion** (`cinema_card_motion`) timeline motion templates. Together with 12 flagship templates (14 total, including all 5 3D depth templates), you can tune accent color, font size (`S/M/L`), and 3D depth inline and save/apply your Brand Kit in one click.
+- **Zero-Key AI Subscription Sign-In (Beta)**: Added **Sign in with ChatGPT** at the top of **Settings → AI Models → Official Providers** (tokens stay in macOS Keychain / Windows DPAPI, with automatic vision fallback and a remote safety switch). Also added zero-API-key split clipping for MCP and CLI (`prepare_media` + `render_from_plan` / `autoclip ingest` + `render`) so Claude Code, Codex, and Cursor users can clip directly with their existing subscription.
+- **Official Codex & Claude Code Plugin Marketplace (#725, thanks `@GamerDubz`)**: Added plugin marketplace manifests and `.mcp.json` at the repo root so you can install the `autoclip` and `template-cloner` skills plus `autoclip-mcp` with `codex plugin marketplace add zhouxiaoka/autoclip` or `/plugin marketplace add zhouxiaoka/autoclip`.
+
+### Fixes & Improvements
+
+- **Multilingual Subtitles & Editorial Layout (#721 / #726 / #722)**: Fixed accented Latin words (such as Spanish) being split mid-word during word-level ASR alignment, removed overly aggressive subtitle truncation in the `editorial` template, and restored spacing between multi-phrase captions (#726); properly detected Japanese as `ja` and preserved Japanese subtitles/copy on international platforms (#721); added a toggle in editorial templates to hide the source channel attribution badge (#722).
+- **Provider & MCP Reliability (#695 / #716)**: Fixed local Ollama `qwen3.5:9b` "Test & Enable" health check failures (#695); migrated `minimax-cn` / `minimax` presets to the OpenAI-compatible `/v1` endpoint and `MiniMax-M3.1-Flash` with backward compatibility for legacy URLs (#716); ignored unexpanded `${AUTOCLIP_API_KEY}` placeholders on MCP startup so saved desktop keys are never overwritten; synced all new UI strings and docs across all 20 locales.
+
+### 新增
+
+- **应用内「✦ 克隆风格」与模板管理**：在模板选择器（含空状态）点击「✦ 克隆风格」，上传参考视频或粘贴链接即可自动解析配色、排版、动效与 3D 景深并生成可复用模板；支持用当前导入视频直接渲染 3 秒实拍预览、自然语言多轮微调、一键撤销，并在「我的模板」中完成 `.zip` 模板包的导入、导出与卸载。
+- **品牌色记忆（Brand Kit）与 2 套全新动效标杆模板**：新增 **重锤动效（`kinetic_slam_pro`）** 与 **流光卡片（`cinema_card_motion`）** 2 套时间轴动效模板；连同 12 套高频官方旗舰模板（共 14 套，含全部 5 套 3D 景深模板）均支持单行实时调节主色、字号（`S/M/L`）与 3D 景深，并可一键「存为品牌色 / 套用品牌色」。
+- **第三方 AI 订阅免 API Key 接入（Beta）**：在「设置 → AI 模型 → 官方供应商」顶部新增「Sign in with ChatGPT」桌面端一键登录（凭证仅存于系统钥匙串 / Windows DPAPI，支持视觉能力自探降级，并配备云端熔断开关）；同步在 MCP 与 CLI 中新增零 API Key 拆步出片（`prepare_media` + `render_from_plan` / `autoclip ingest` + `render`），让 Claude Code、Codex、Cursor 等用户直接复用自身订阅额度出片。
+- **Codex & Claude Code 官方插件市场（#725，感谢 `@GamerDubz`）**：仓库根目录新增插件市场清单与 `.mcp.json`，支持 `codex plugin marketplace add zhouxiaoka/autoclip` 或 Claude Code `/plugin marketplace add zhouxiaoka/autoclip` 一键安装 `autoclip`、`template-cloner` 技能与官方 `autoclip-mcp` 服务。
+
+### 修复与改进
+
+- **多语言字幕与杂志风排版（#721 / #726 / #722）**：修复西语等带重音符号的拉丁语词汇被拦腰切词导致 ASR 词级时间戳对齐失效的问题，移除 `editorial` 模板对字幕的超宽强制截断并补齐多短语空格（#726）；将日语正确识别为 `ja` 并在海外平台保留日语字幕与文案（#721）；为编辑风模板新增可隐藏原频道/出处角标的开关（#722）。
+- **模型服务商与 MCP 兼容性（#695 / #716）**：修复本地 Ollama `qwen3.5:9b`「测试并启用」探活失败问题（#695）；`minimax-cn` / `minimax` 预设切换至 OpenAI 兼容 `/v1` 与 `MiniMax-M3.1-Flash` 并自动兼容旧路径（#716）；MCP 启动自动忽略未展开的 `${AUTOCLIP_API_KEY}` 占位符，避免覆盖桌面端已保存密钥；全套新界面文案与文档同步覆盖全部 20 语种。
+
 ## [1.6.3] - 2026-11-27
 
 ### 要点
@@ -817,7 +857,8 @@ _（本周尚无改动）_
 
 ### 链接
 
-- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.3...HEAD
+- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.4...HEAD
+- [1.6.4]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.3...v1.6.4
 - [1.6.3]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.2...v1.6.3
 - [1.6.2]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.1...v1.6.2
 - [1.6.1]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.0...v1.6.1
