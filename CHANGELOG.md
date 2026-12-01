@@ -9,6 +9,84 @@
 
 _（本周尚无改动）_
 
+## [1.6.6] - 2026-12-01
+
+### 要点
+
+#### English
+- Redesigned the **Studio Editor Workbench**: 3-pane desktop layout with a collapsible draft rail, continuous multi-scene virtual timeline (trim, split, undo/redo, autosave), direct stage framing drag, and contextual inspector
+- Added **Hook Studio (First 3 Seconds)**: generate 3 opening hook headlines with multi-select batch version creation, plus an independent grounded **Highlight Lead-in** switch to preview and prepend a high-energy soundbite at `0:00`
+- Added **Native NLE Project Export**: export non-destructive timelines with synchronized SRT subtitles and `[HOOK]` markers to **Premiere Pro / DaVinci Resolve (XML)**, **Final Cut Pro (FCPXML)**, **EDL**, and **JianyingPro / CapCut** (including 1-click local desktop draft writing)
+- Added **Source Timeline** on the project results page (#761), expanded the **Turnkey MCP Agent Ecosystem** (#758), fixed the **Windows Sign in with ChatGPT 2560-byte Credential Manager loop** via DPAPI (#760), and updated the default blank OpenAI cover model to `gpt-image-2.5-flare` (#764)
+
+#### 中文
+- 全新升级 **Studio 三栏精剪工作台**：左侧可折叠草稿列表、底部连续多镜头虚拟时间轴（支持修剪、分割、撤销/重做与自动保存）、画面直拖取景与右侧分 Tab 检查器
+- 新增 **「开场 · 黄金前 3 秒」（Hook Studio）**：一键生成 3 种角度的开场大字方案并支持多选批量存为新版本，同时独立支持「高光原声前置」开关，可试听并把精彩片段前置到 `0:00` 冷开场
+- 新增 **剪辑工程无损导出（NLE Export）**：支持导出 **Premiere Pro / DaVinci Resolve（XML）**、**Final Cut Pro（FCPXML）**、**EDL** 与 **剪映 / CapCut 草稿**（桌面端支持直写本机剪映/CapCut 草稿目录），完整保留分段、画幅构图、字幕与 `[HOOK]` 标记
+- 新增项目结果页**原片时间线**与全量切片翻页修复（#761）、升级 **MCP Agent 工具生态**（#758）、修复 **Windows 端 ChatGPT 订阅登录 2560 字节凭据超限死循环**（#760），并将 OpenAI 封面留空默认模型更新为 `gpt-image-2.5-flare`（#764）
+
+### Fixes & Improvements
+
+- **Studio 3-Pane Workbench (`studio_workbench_v2`)**: Rebuilt `StudioEditor` into a 3-pane desktop workspace with a collapsible `ClipRail`, continuous `TimelineStrip` (drag-trim handles, playhead split `S`, one-click Tight Cut, keyboard shortcuts, undo/redo, and 1.5s autosave), direct horizontal crop drag on the video stage, contextual `EditorInspector`, and quick workbench entrypoints on `ProjectCard` and `ProjectDetailPage`.
+- **Hook Studio — First 3 Seconds (`studio_hook_studio_v1`)**: Added `Scene.role` (`main` / `hook`), reserved `Draft.audio_tracks` for upcoming multi-track audio workflows, added `POST /api/v1/studio/{project_id}/hook-variants` (3 orthogonal hook headline angles + strictly grounded highlight cue candidates), and built `HookPanel` with multi-select batch draft creation, decoupled **Highlight Lead-in** audition & `0:00` prepend toggle, `[HOOK]` NLE markers, and `studio_hook_applied` analytics.
+- **Native NLE Project Export (`studio_nle_export_v1`)**: Added `backend/services/studio/nle_export.py` and Studio NLE routes (`/nle/destinations`, `/drafts/{draft_id}/export-nle`, `/nle/{artifact_id}`) supporting Premiere/Resolve FCP7 XML, Final Cut Pro FCPXML 1.10, CMX 3600 EDL, and JianyingPro / CapCut `draft_content.json` (ZIP archive download or direct local draft folder write in desktop mode), integrated into the Export dialog via a `Render MP4 | Export NLE Project` switcher with `studio_nle_exported` analytics.
+- **Feature Flags & Kill-Switches**: Gated `studio_workbench_v2`, `studio_nle_export_v1`, and `studio_hook_studio_v1` across frontend (`flags.defaults.json`, `flags.ts`, `FlagOverrides.tsx`) and backend (`features.py`, 503 kill-switches in `studio.py`), supporting remote/local overrides, `autoclip_safe_mode`, and `AUTOCLIP_FLAGS`.
+- **Source Timeline & Clip Pagination Fixes (#761, thanks `@Deeeeex`)**: Added `SourceTimeline` on the project results page to inspect draft scenes and existing clips along the source video timeline; fixed `projectApi.getClips` pagination beyond 20 clips with explicit incomplete-list retry handling and millisecond timestamps; hardened `PublishClipPage` / `PublishWeekPage` against stale cover responses and cross-project mismatches.
+- **Turnkey MCP Agent Ecosystem (#758)**: Expanded `backend/mcp_server.py`, `skills/autoclip`, `.cursor/rules/autoclip.mdc`, and `mcpb/manifest.json` with `list_recordings`, OBS gaming highlight workflows, MCP prompts, and agent recipes.
+- **Windows Sign in with ChatGPT Credential Storage (#760)**: Switched Windows SIWC token storage to per-user DPAPI encrypted files (`_WindowsDpapiStore`) with atomic unique temporary file replacement to bypass Windows Credential Manager's 2560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` limit, transparently migrating and cleaning up legacy `WinVaultKeyring` entries on read/write/delete.
+- **OpenAI Default Cover Model (#764, thanks `@pcbeingused33`)**: Updated the blank-model fallback for OpenAI-compatible cover generation and editing from deprecated `gpt-image-1` to `gpt-image-2.5-flare`.
+
+### 修复与改进
+
+- **Studio 三栏精剪工作台（`studio_workbench_v2`）**：将 `StudioEditor` 升级为左侧可折叠草稿条、中部画幅预览与连续多镜头虚拟时间轴（支持修剪把手、`S` 键分割、一键去停顿、撤销/重做与 1.5s 自动保存）、右侧分 Tab 属性检查器的三栏桌面工作台，支持画面直拖取景，并在首页项目卡片与项目详情页新增快捷切换入口。
+- **「开场 · 黄金前 3 秒」（`studio_hook_studio_v1`）**：新增 `Scene.role`（`main` / `hook`）并预留多轨音频结构 `Draft.audio_tracks`；新增 `POST /api/v1/studio/{project_id}/hook-variants` 接口生成 3 个角度的开场大字文案与严基于原片字幕的高光前置候选；右侧新增独立解耦的「开场大字方案」（支持多选批量「存为新版本」）与「高光原声前置」试听/一键前置开关，并同步输出 NLE `[HOOK]` 标记与 `studio_hook_applied` 埋点。
+- **剪辑工程无损导出（`studio_nle_export_v1`）**：新增 `nle_export.py` 与 `/nle/destinations`、`/export-nle`、`/nle/{artifact_id}` 接口，支持导出 Premiere / DaVinci Resolve（FCP7 XML）、Final Cut Pro（FCPXML 1.10）、CMX 3600 EDL 及剪映 / CapCut 草稿工程（支持 ZIP 下载与桌面端一键直写本机草稿目录），并接入导出弹窗模式切换器与 `studio_nle_exported` 埋点。
+- **新功能 Feature Flag 开关与后端熔断**：为 `studio_workbench_v2`、`studio_nle_export_v1`、`studio_hook_studio_v1` 全链路接入前后端特性开关（默认开启），支持远程/设置页本地开关、`autoclip_safe_mode` 安全模式全关及后端 `AUTOCLIP_FLAGS` 503 紧急熔断。
+- **项目结果页原片时间线与切片翻页修复（#761，感谢 `@Deeeeex`）**：新增 `SourceTimeline` 组件按原片时码浏览草稿镜头或已有切片并点击跳转上下文；修复 `projectApi.getClips` 旧版仅拉取第 1 页（20 条）的问题，改为全量翻页去重并补充未加载完整提示与重试按钮；修复发布页异步封面响应覆盖用户编辑的竞态。
+- **MCP Agent 生态扩展（#758）**：在 `mcp_server.py`、`skills/autoclip`、`.cursor/rules/autoclip.mdc` 与 `mcpb/manifest.json` 中补齐 `list_recordings`、OBS 游戏高光流、MCP 提示词模板与 Agent 使用配方。
+- **Windows ChatGPT 订阅登录凭据超限修复（#760）**：在 Windows 端默认使用用户态 DPAPI 加密文件存储 SIWC OAuth 凭据（采用唯一临时文件原子替换），彻底规避 Windows Credential Manager 2560 字节上限导致的登录成功后仍被踢回未登录的问题，并在读取/写入/注销时自动迁移并清理旧凭据库残留。
+- **OpenAI 封面默认模型更新（#764，感谢 `@pcbeingused33`）**：修复 OpenAI 兼容封面生成与编辑在模型留空时仍回落至已停用 `gpt-image-1` 的问题，统一更新为 `gpt-image-2.5-flare`。
+
+## [1.6.5] - 2026-11-30
+
+### 要点
+
+#### English
+- Added **One-Click Tight Cut (Remove Pauses)** in the Studio editor: automatically trims dead air and long pauses while protecting spoken captions and speaker-tracking framing, with 1-click undo
+- Upgraded **Zero-Key Onboarding**: surfaced **Sign in with ChatGPT (no API key)** and **Local Ollama auto-detect (1-click connect)** directly on the home setup card
+- Hardened local Whisper model downloads in mainland China with a direct **ModelScope** fallback source and socket stall timeouts so downloads no longer hang at 0% on `xethub.hf.co` redirects
+- Fixed Sign in with ChatGPT (Beta) timeout crashes, Gemini 2.5 Flash probes, "Street" lower third (#751), 4 Windows preview MP4s (`yuv420p`), title toggle (#742), subtitle numbers/sizing (#749/#750), Japanese landscape/SDK, Ollama `qwen3.5`/`gemma4` 400 retries (#752), and Docker self-hosting (#728–#731)
+
+#### 中文
+- Studio 编辑页新增「**一键去停顿**（Tight Cut）」：自动剪掉口播中的长停顿与气口，智能避开说话字幕并同步跟随人物取景，支持一键还原
+- 首屏引导升级「**免 API Key 极速开局**」：直接露出「用 ChatGPT 订阅登录（免密钥）」与「本机 Ollama 自动发现一键连接」，大幅降低新用户首片门槛
+- 加固国内网络下本地 Whisper 模型下载：新增 **魔搭 ModelScope 直连兜底源** 与卡顿超时保护，彻底解决 `hf-mirror` 跳转 `xethub.hf.co` 卡在 0 字节的问题
+- 修复 ChatGPT 订阅分析超时崩溃、Gemini 2.5 Flash 探活失败、「街头快剪」纯黑下底（#751）、4 款 Windows 模板预览 `yuv420p`、画面标题开关（#742）、数字/时间断行与旋转字号（#749/#750）、日语横屏与 SDK、Ollama `qwen3.5`/`gemma4` 400 重试（#752）与 Docker 自托管（#728–#731）
+
+### Fixes & Improvements
+
+- **One-Click Tight Cut (Remove Pauses)**: Added `POST /api/v1/studio/{project_id}/trim-silences` and a **Trim pauses** control in the Studio editor settings panel; uses bundled FFmpeg `silencedetect`, protects spoken caption cues, preserves natural breathing padding (`0.14s`), rebases per-scene `crop_track` keyframes across split scenes, and supports 1-click restore.
+- **Zero-Key Quick Start & First-Clip Activation**: Added local-only `GET /api/v1/settings/ollama/detect` (800ms localhost probe filtering out embedding models and guarding `<=8GB` laptops against heavy `>=7B` local models) and surfaced 1-click local Ollama connection plus **Sign in with ChatGPT (no API key)** in both the first-run modal (`FirstRunSetup`) and `ImportSetupCard`; added `AQ.` Gemini and `gsk_` Groq key prefix auto-detection with a 1-click **Switch to provider** button in `ProviderFields`; switched official Gemini default concurrency to sequential (`1`) with automatic `429` clip-job fallback to `gemini-2.5-flash-lite`; added coarse anonymous hardware tier telemetry (`ram_tier`, `gpu_tier`), automatic Top-3 first-pass rendering on `<=8GB` low-spec machines, background Whisper warmup after AI setup, VAD-off retry when local Whisper returns an empty transcript, a gentle rate-limited post-save GitHub Star prompt, and native `openai.Timeout` / `openai.DefaultHttpxClient` compatibility for `httpx2 >= 2.17`.
+- **Whisper China Download Resilience (ModelScope Fallback)**: Added direct ModelScope (`Systran/faster-whisper-*`) download fallback into the standard local snapshot cache when `huggingface.co` is unreachable, plus bounded `HF_HUB_DOWNLOAD_TIMEOUT` / `HF_HUB_ETAG_TIMEOUT` to avoid indefinite `xethub.hf.co` 0-byte stalls.
+- **Sign in with ChatGPT & Gemini 2.5 Flash Reliability**: Fixed `ChatGPTSubscriptionProvider` passing a `(connect, read)` timeout tuple into `_post_stream`'s nested tuple (which threw `ValueError: Invalid timeout` and caused `analyze / timeout` failures across Windows and macOS), plus mapped mid-stream read timeouts cleanly; set `thinking_budget: 0` on official `gemini-2.5-flash` connection and trial probes so `maxOutputTokens=16` is no longer exhausted by thinking tokens.
+- **Full-Bleed Street Template & Windows Template Previews (#751)**: Updated the built-in **Street** (`street`) template from a top-1290px window with a solid black lower third to full-bleed `1080×1920` 9:16 framing with a translucent bottom gradient scrim (automatically hidden when no caption or speaker label is shown), while preserving its `1.00 ↔ 1.22` punch-in rhythm; re-encoded `streamer_split`, `gta_wasted`, `streamer_pip`, and `meme_setup` preview MP4s from `yuvj420p` to standard TV-range `yuv420p` for reliable Windows WebView2 playback.
+- **Subtitle Typography, Title Toggle & Export Sizing (#742 / #749 / #750, thanks `@HEOJUNFO`)**: Added an on/off toggle (`Packaging.title_enabled`) to hide burned opening/cover title cards and top headlines on card templates like `podcast_dark` while preserving cover artwork titles (#742); preserved commas and colons inside numbers and clock times (`1,000,000`, `10:30`, `16:9`) so they are never respaced or split mid-number (#749); aligned subtitle line budget and font size with the actual output frame including phone `90°/270°` display rotation metadata, and bumped the caption cache key to `_captions-v3` (#750).
+- **Japanese & Local Ollama Reliability (#752)**: Extended Japanese language preservation (`effective_audience_language`) to `youtube_long` landscape exports and titles, added native Japanese labels (`ja`) and international fallback to `ac-template-sdk.js`; hardened Ollama `qwen3`/`qwen3.5`/`gemma4` requests with OpenAI-compatible `reasoning_effort: "none"` alongside `think: false` (automatically stripping injected thinking fields on local HTTP 400 in both chat and vision calls) and stripped unclosed `<think>` tags in studio JSON decoding (#752); blocked `pytest` runs from uploading synthetic diagnostics cases to the production Cloudflare Worker.
+- **Docker, Logging & Contributor Docs (#728 / #729 / #730 / #731 / #747, thanks `@wqlC`, `@thanhhfishyu`, `@Zotixxx`)**: Fixed Linux `child_guard.py` killing Whisper install subprocesses under Docker PID 1 (#728); preserved Uvicorn `AccessFormatter` tuple arguments during secret redaction (#729); served built web assets from FastAPI in `mode="web"` with corrected Docker Compose ports/healthchecks (#730); untracked runtime artifacts (`backend/dump.rdb`, `backend/system_health_report.json`, #731); added English contributing guide (`CONTRIBUTING.en.md`, #747).
+- **Release Infrastructure**: Integrated two-phase SignPath Foundation Windows Authenticode signing pipeline with post-signing Tauri updater `.exe.sig` re-signing in `Desktop Build` (enabled for test signing now, ready for production release signing once the SignPath production certificate is issued).
+
+### 修复与改进
+
+- **一键去停顿（Tight Cut）**：新增 `POST /api/v1/studio/{project_id}/trim-silences` 接口与 Studio 编辑页「一键去停顿」按钮；复用内置 FFmpeg `silencedetect` 检测长停顿，自动避开字幕说话区间并保留 `0.14s` 自然换气，切分镜头时同步重映射 `crop_track` 人物跟随关键帧，支持一键还原停顿。
+- **免 API Key 极速开局引导**：新增纯本地 800ms 探测接口 `GET /api/v1/settings/ollama/detect`（自动过滤 embedding 模型并推荐对话模型），并在首页 `ImportSetupCard` 直接提供「一键连接本机 Ollama」与「用 ChatGPT 订阅登录（免密钥）」入口。
+- **Whisper 国内下载防卡死（魔搭 ModelScope 兜底）**：当 `huggingface.co` 不可达时自动优先走 ModelScope 官方 `Systran/faster-whisper-*` 直连源写入标准离线缓存目录，同时补齐 `HF_HUB_DOWNLOAD_TIMEOUT` / `HF_HUB_ETAG_TIMEOUT` 防止 `hf-mirror` 跳转 `xethub.hf.co` 长时间卡在 0 字节。
+- **ChatGPT 订阅通道与 Gemini 2.5 Flash 探活修复**：修复 `ChatGPTSubscriptionProvider` 将 `(connect, read)` 超时二元组重复嵌套传入 `requests.post` 导致双端分析必现 `Invalid timeout`（`analyze / timeout`）的问题，并补齐流式读取超时捕获；为官方 `gemini-2.5-flash` 连接测试与试跑探测补齐 `thinking_budget: 0`，避免 `maxOutputTokens=16` 被默认思考耗尽导致测试连接失败。
+- **街头快剪全画幅优化与 Windows 模板预览修复（#751）**：内置「街头快剪（`street`）」模板由原先上方 1290px 窗口 + 下方纯黑底改为全画幅 `1080×1920` 铺底与底部半透明暗色渐变遮罩（无字幕或无说话人标签时自动隐藏遮罩），同时完整保留 `1.00 ↔ 1.22` 节奏推进；将 `streamer_split`、`gta_wasted`、`streamer_pip`、`meme_setup` 4 套模板预览视频由 `yuvj420p` 重编码为标准 `yuv420p`，解决 Windows WebView2 预览解码失败问题。
+- **字幕排版、画面标题开关与导出字号修复（#742 / #749 / #750，感谢 `@HEOJUNFO`）**：为模板成片新增「画面标题/片头」开关（`Packaging.title_enabled`），关闭后可隐藏 `podcast_dark` 等模板画面内压制的片头标题卡与顶部大标题，同时保留封面图标题（#742）；修复数字与时间里的 `,` / `:` / `：`（如 `1,000,000`、`10:30`、`16:9`）被误判为断句符导致插空格或从数字中间换行的问题（#749）；修复原画竖屏、`layout=none` 及手机 `90°/270°` 旋转视频导出时字幕行宽与字号未按实际输出画幅计算的问题，并将字幕缓存键升级为 `_captions-v3`（#750）。
+- **日语支持补全与本地 Ollama 稳定性（#752）**：将日语保留逻辑同步补齐至 `youtube_long` 横屏导出与标题生成，为共享模板 SDK（`ac-template-sdk.js`）新增日语标签（`ja`）与非中文国际兜底；为本地 Ollama `qwen3`/`qwen3.5`/`gemma4` 请求同时传入 OpenAI 兼容的 `reasoning_effort: "none"` 与 `think: false`（对话与视觉链路遇本地 HTTP 400 自动剥离思考参数重试一次），并在 Studio JSON 解析中兼容剥离未闭合的 `<think>` 标签（#752）；在 `pytest` 环境下阻断诊断模块向线上 Cloudflare Worker 上报测试数据。
+- **Docker 自托管、日志与贡献文档（#728 / #729 / #730 / #731 / #747，感谢 `@wqlC`、`@thanhhfishyu`、`@Zotixxx`）**：修复 Docker 容器 PID 1 环境下 `child_guard.py` 误杀 Whisper 安装子进程（#728）；修复日志脱敏破坏 Uvicorn 访问日志五元组格式导致报错（#729）；支持 `mode="web"` 直接托管前端构建产物并修正 Compose 端口与健康检查（#730）；移除误跟踪的运行时文件（#731）；新增英文贡献指南 `CONTRIBUTING.en.md`（#747）。
+- **发版与签名基础设施**：在 `Desktop Build` 中接入 SignPath Foundation Windows 两阶段 Authenticode 代码签名流程与签名后 Tauri 更新器 `.exe.sig` 重签逻辑（现已可用于测试签名验证，待 SignPath 正式证书签发后一键开启正式版签名）。
+
 ## [1.6.4] - 2026-11-29
 
 ### 要点
@@ -857,7 +935,9 @@ _（本周尚无改动）_
 
 ### 链接
 
-- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.4...HEAD
+- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.6...HEAD
+- [1.6.6]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.5...v1.6.6
+- [1.6.5]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.4...v1.6.5
 - [1.6.4]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.3...v1.6.4
 - [1.6.3]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.2...v1.6.3
 - [1.6.2]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.1...v1.6.2

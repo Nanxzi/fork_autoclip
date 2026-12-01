@@ -36,6 +36,12 @@ def project_or_404(project_id: str, db: Session):
         raise HTTPException(404, '项目不存在')
     return project
 
+
+def _require_feature(name: str, message: str) -> None:
+    from backend.services.studio.features import flag_enabled, resolve_features
+    if not flag_enabled(resolve_features(), name):
+        raise HTTPException(503, {'code': 'disabled', 'message': message})
+
 from backend.core.failure_attribution import ModelResponseInvalid  
 
 def call(fn, *args, **kwargs):
@@ -91,8 +97,13 @@ def title_preset_thumbnail(style: Literal['comic', 'neon', 'arena', 'editorial',
 
 @router.get('/readiness')
 def import_readiness():
+    from backend.core import hardware_profile
     from backend.services.studio import readiness
-    return {**readiness.report(), 'batch_import_receipts': True}
+    return {
+        **readiness.report(),
+        'batch_import_receipts': True,
+        'hardware': hardware_profile.detect(),
+    }
 
 
 class InspectUrlBody(BaseModel):
@@ -1192,6 +1203,50 @@ def rewrite(project_id: str, body: RewriteRequest, db: Session = Depends(get_db)
         raise HTTPException(502, '生成文案失败，请检查模型设置后重试；原稿未改动') from None
     return candidate
 
+@router.post('/{project_id}/hook-variants')
+def hook_variants(project_id: str, body: Draft, db: Session = Depends(get_db)):
+    """Generate 3 orthogonal opening hook headlines + grounded highlight lead-in candidates. Pure analysis."""
+    _require_feature('studio_hook_studio_v1', '开场实验室暂未开启')
+    from backend.pipeline.quality import to_seconds
+    from backend.services.publish_export import _load_srt_entries
+    from backend.services.studio import hooks
+
+    project_or_404(project_id, db)
+    state = store.read(project_id)
+    if not any(d['id'] == body.id for d in state.get('drafts', [])):
+        raise HTTPException(404, '草稿不存在')
+
+    cues: list[tuple[float, float, str]] = []
+    if body.packaging and body.packaging.cues:
+        for c in body.packaging.cues:
+            txt = (c.text or '').strip()
+            if txt and c.end > c.start:
+                cues.append((float(c.start), float(c.end), txt))
+    else:
+        try:
+            for entry in _load_srt_entries(project_id):
+                start = to_seconds(entry.get('start_time'))
+                end = to_seconds(entry.get('end_time'))
+                txt = (entry.get('text') or '').strip()
+                if txt and end > start:
+                    cues.append((start, end, txt))
+        except Exception:  # noqa: BLE001 - cues optional when no SRT exists
+            cues = []
+
+    variant_match = next(
+        (v for v in state.get('output_variants', []) if v.get('draft_id') == body.id),
+        None,
+    )
+    strategy_id = (variant_match or {}).get('strategy_id')
+    try:
+        return hooks.generate_hook_package(body, cues, strategy_id=strategy_id)
+    except QuotaExhausted:
+        raise HTTPException(422, {'code': 'insufficient_quota', 'message': sentence('insufficient_quota')}) from None
+    except Exception as error:
+        capture_studio_exception(error, 'hook_variants')
+        raise HTTPException(502, '生成开场方案失败，请检查模型设置后重试') from None
+
+
 @router.get('/{project_id}/subtitles')
 def subtitles(project_id: str, db: Session = Depends(get_db), draft_id: Optional[str] = None,
               width: int = Query(1080, ge=1, le=32768), height: int = Query(1920, ge=1, le=32768),
@@ -1244,6 +1299,43 @@ def auto_frame(project_id: str, body: Draft, db: Session = Depends(get_db)):
         capture_studio_exception(error, 'auto_frame')
         raise HTTPException(502, '自动取景失败，可手动调整取景位置') from None
 
+
+@router.post('/{project_id}/trim-silences')
+def trim_silences(
+    project_id: str,
+    body: Draft,
+    min_silence_sec: float = Query(0.70, ge=0.3, le=3.0),
+    keep_pad_sec: float = Query(0.14, ge=0.04, le=0.5),
+    db: Session = Depends(get_db),
+):
+    """Detect and trim long silent pauses in the draft's scenes. Pure analysis: nothing is saved."""
+    from backend.pipeline.quality import to_seconds
+    from backend.services.publish_export import _load_srt_entries
+    from backend.services.studio import silence_trim
+    project_or_404(project_id, db)
+    video = call(jobs.source, project_id)
+    extra_cues: list[tuple[float, float]] = []
+    if not (body.packaging and body.packaging.cues):
+        try:
+            for entry in _load_srt_entries(project_id):
+                start = to_seconds(entry.get('start_time'))
+                end = to_seconds(entry.get('end_time'))
+                if end > start:
+                    extra_cues.append((start, end))
+        except Exception:  # noqa: BLE001 - speech guard is optional when no SRT exists
+            extra_cues = []
+    try:
+        return silence_trim.trim_draft_silences(
+            video,
+            body,
+            extra_cues=extra_cues,
+            min_silence_sec=min_silence_sec,
+            keep_pad_sec=keep_pad_sec,
+        )
+    except Exception as error:
+        capture_studio_exception(error, 'trim_silences')
+        raise HTTPException(502, '去停顿分析失败，请稍后重试') from None
+
 @router.post('/{project_id}/drafts/{draft_id}/export')
 def export(project_id: str, draft_id: str, body: ExportDraftRequest | None = None, db: Session = Depends(get_db)):
     project_or_404(project_id, db)
@@ -1266,6 +1358,133 @@ def export(project_id: str, draft_id: str, body: ExportDraftRequest | None = Non
             and not any(item.get('draft_id') == draft_id for item in state.get('output_variants', []))):
         return call(jobs.export, project_id, draft, html_template=draft.html_template)
     return call(jobs.export, project_id, draft)
+
+class ExportNleRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    format: Literal['premiere_xml', 'fcpxml', 'edl', 'jianying', 'capcut']
+    delivery: Literal['zip', 'local_draft'] = 'zip'
+    revision: Optional[int] = None
+
+
+@router.get('/nle/destinations')
+def nle_destinations():
+    """Detect local desktop NLE draft folders (JianyingPro / CapCut)."""
+    _require_feature('studio_nle_export_v1', '剪辑工程导出暂未开启')
+    from backend.core.path_utils import is_desktop_mode
+    from backend.services.studio import nle_export
+    desktop = is_desktop_mode()
+    if not desktop:
+        return {
+            'desktop': False,
+            'jianying': {'detected': False, 'path': ''},
+            'capcut': {'detected': False, 'path': ''},
+        }
+    dirs = nle_export.detect_local_nle_draft_dirs()
+    return {
+        'desktop': True,
+        'jianying': dirs.get('jianying', {'detected': False, 'path': ''}),
+        'capcut': dirs.get('capcut', {'detected': False, 'path': ''}),
+    }
+
+
+@router.post('/{project_id}/drafts/{draft_id}/export-nle')
+def export_nle(project_id: str, draft_id: str, body: ExportNleRequest, db: Session = Depends(get_db)):
+    """Export a Studio draft as a native NLE project (Premiere/Resolve/FCP/EDL/Jianying/CapCut)."""
+    _require_feature('studio_nle_export_v1', '剪辑工程导出暂未开启')
+    from backend.core.path_utils import is_desktop_mode
+    from backend.pipeline.quality import to_seconds
+    from backend.services.publish_export import _load_srt_entries, _probe
+    from backend.services.studio import nle_export
+
+    project_or_404(project_id, db)
+    state = store.read(project_id)
+    raw = next((d for d in state['drafts'] if d['id'] == draft_id), None)
+    if not raw:
+        raise HTTPException(404, '草稿不存在')
+    if body.revision is not None and body.revision != raw['revision']:
+        raise HTTPException(409, '草稿已在另一窗口更新，请重新加载后再导出')
+
+    draft = Draft.model_validate(raw)
+    call(validate_draft, project_id, draft)
+    video = call(jobs.source, project_id)
+    probe_info = _probe(video)
+
+    fallback_cues: list[tuple[float, float, str]] = []
+    if not (draft.packaging and draft.packaging.cues):
+        try:
+            for entry in _load_srt_entries(project_id):
+                start = to_seconds(entry.get('start_time'))
+                end = to_seconds(entry.get('end_time'))
+                text = (entry.get('text') or '').strip()
+                if end > start and text:
+                    fallback_cues.append((start, end, text))
+        except Exception:  # noqa: BLE001 - subtitles are optional for NLE export
+            fallback_cues = []
+
+    ir = call(nle_export.build_nle_ir, project_id, draft, video, probe_info, fallback_cues)
+
+    if body.delivery == 'local_draft':
+        if not is_desktop_mode():
+            raise HTTPException(400, '本地草稿直写仅支持桌面版，请改用 ZIP 下载')
+        if body.format not in ('jianying', 'capcut'):
+            raise HTTPException(422, '仅剪映或 CapCut 草稿支持直接写入本地目录')
+        dest = call(nle_export.write_local_jianying_draft, ir, body.format)
+        return {
+            'delivery': 'local_draft',
+            'format': body.format,
+            'written_path': str(dest),
+            'draft_name': dest.name,
+            'scene_count': len(ir.scenes),
+            'cue_count': len(ir.cues),
+        }
+
+    filename, payload = call(nle_export.package_nle_archive, ir, body.format)
+    artifact_id = f'nle-{uuid.uuid4().hex[:16]}'
+    nle_dir = store.directory(project_id) / 'output' / 'studio' / 'nle'
+    nle_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = nle_dir / f'{artifact_id}.zip'
+    meta_path = nle_dir / f'{artifact_id}.json'
+    zip_path.write_bytes(payload)
+    meta_path.write_text(json.dumps({'filename': filename}, ensure_ascii=False), encoding='utf-8')
+    return {
+        'delivery': 'zip',
+        'format': body.format,
+        'artifact_id': artifact_id,
+        'filename': filename,
+        'size_bytes': len(payload),
+        'scene_count': len(ir.scenes),
+        'cue_count': len(ir.cues),
+    }
+
+
+@router.get('/{project_id}/nle/{artifact_id}')
+def download_nle_archive(project_id: str, artifact_id: str, db: Session = Depends(get_db)):
+    """Download a previously packaged NLE project archive."""
+    _require_feature('studio_nle_export_v1', '剪辑工程导出暂未开启')
+    from urllib.parse import quote
+    from backend.services.studio import nle_export
+
+    project_or_404(project_id, db)
+    safe_id = call(nle_export.validate_artifact_id, artifact_id)
+    nle_dir = (store.directory(project_id) / 'output' / 'studio' / 'nle').resolve()
+    zip_path = (nle_dir / f'{safe_id}.zip').resolve()
+    if zip_path.parent != nle_dir or not zip_path.is_file():
+        raise HTTPException(404, '工程文件不存在或已过期')
+    filename = f'{safe_id}.zip'
+    meta_path = nle_dir / f'{safe_id}.json'
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            if isinstance(meta.get('filename'), str) and meta['filename'].strip():
+                filename = meta['filename'].strip()
+        except Exception:  # noqa: BLE001 - fall back to artifact_id filename
+            pass
+    return FileResponse(
+        zip_path,
+        media_type='application/zip',
+        headers={'Content-Disposition': f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
 
 @router.get('/{project_id}/exports/{job_id}/video')
 def rendered_video(project_id: str, job_id: str, download: bool = False, db: Session = Depends(get_db)):

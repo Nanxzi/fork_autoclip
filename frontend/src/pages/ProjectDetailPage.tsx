@@ -27,15 +27,16 @@ import FeedbackDialog from '../components/FeedbackDialog'
 import DiagnosticsDialog from '../features/diagnostics/DiagnosticsDialog'
 import FailureHint from '../features/diagnostics/FailureHint'
 import { nextLiveFailure } from '../features/diagnostics/failureHintPolicy'
-import { Btn, Icon, parseTimecode, fmtDuration } from '../ui'
+import { Btn, Icon, Segmented, parseTimecode, fmtDuration } from '../ui'
 import { openExternalLink } from '../utils/externalLinks'
-import { flagAssigned } from '../analytics/flags'
+import { flagAssigned, useFlag } from '../analytics/flags'
 import { trackLegacyEntry } from '../analytics/studio'
 
 const ProjectDetailPage: React.FC = () => {
   useTranslation()
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
+  const workbenchOn = useFlag('studio_workbench_v2') === true
   const {
     currentProject,
     setCurrentProject,
@@ -122,12 +123,17 @@ const ProjectDetailPage: React.FC = () => {
       if (version !== loadVersion.current) return
       if (project.status === 'completed') {
         try {
+          let clipsIncomplete = false
           const [clips, collections] = await Promise.all([
-            projectApi.getClips(id),
+            projectApi.getClips(id, () => { clipsIncomplete = true }),
             projectApi.getCollections(id)
           ])
           if (version !== loadVersion.current) return
-          const projectWithData = { ...project, clips: clips || [], collections: collections || [] }
+          const previousClips = currentProject?.id === id ? currentProject.clips : project.clips
+          const projectWithData = {
+            ...project, clips: clipsIncomplete && !clips.length ? previousClips || [] : clips,
+            clipsIncomplete, collections: collections || [],
+          }
           setCurrentProject(projectWithData)
           // 同步更新项目列表，避免页面与列表状态漂移
           upsertProject(projectWithData)
@@ -337,10 +343,9 @@ const ProjectDetailPage: React.FC = () => {
             <div className="ac-meta">
               {isVisual ? <span>{t('智能制作')}</span> : isCompleted ? (
                 <>
-                  <span>{t("切片数量", { count: clips.length })}</span>
-                  <span className="dot" />
+                  {!currentProject.clipsIncomplete && <><span>{t("切片数量", { count: clips.length })}</span><span className="dot" /></>}
                   <span>{t("合集数量", { count: collections.length })}</span>
-                  {totalClipSec > 0 && (
+                  {!currentProject.clipsIncomplete && totalClipSec > 0 && (
                     <>
                       <span className="dot" />
                       <span>{t("共")} <span className="ac-mono">{fmtDuration(totalClipSec)}</span></span>
@@ -373,7 +378,21 @@ const ProjectDetailPage: React.FC = () => {
             </div>
           </div>
           {isCompleted && (
-            <Btn onClick={() => navigate(`/project/${currentProject.id}/publish`)}>{t("发布记录")}</Btn>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '0 0 auto' }}>
+              {workbenchOn && (
+                <Segmented
+                  size="sm"
+                  ariaLabel={t('studio.workbench.view_switch')}
+                  value="overview"
+                  options={[
+                    { value: 'overview', label: t('studio.workbench.view_overview') },
+                    { value: 'studio', label: t('studio.workbench.view_studio') },
+                  ]}
+                  onChange={value => { if (value === 'studio') navigate(`/project/${currentProject.id}/studio`) }}
+                />
+              )}
+              <Btn onClick={() => navigate(`/project/${currentProject.id}/publish`)}>{t("发布记录")}</Btn>
+            </div>
           )}
           {!isVisual && currentProject.status === 'pending' && (
             <Btn variant="cta" onClick={() => { trackLegacyEntry({ legacy_action: 'start_processing' }, flagAssigned('hide_legacy_entrypoints')); void handleStartProcessing() }} loading={statusLoading}>{t("开始处理")}</Btn>
@@ -389,6 +408,10 @@ const ProjectDetailPage: React.FC = () => {
         </div>
       </header>
 
+      {currentProject.clipsIncomplete && <div role="status" className="studio-actions">
+        <span>{t('切片列表未加载完整。')}</span>
+        <Btn size="sm" onClick={() => void loadProject()}>{t('重试')}</Btn>
+      </div>}
       {liveFailure && <FailureHint active project={currentProject} />}
       {isCompleted || isVisual ? (
         <StudioResults key={currentProject.id} project={currentProject} onCreateCollection={() => setShowCreateCollection(true)} onReload={loadProject}>

@@ -10,7 +10,7 @@ export interface AutoFrameResult { window_fraction: number; scenes: { id: string
 export type FrameMode = 'crop' | 'fit'
 /** One shot of a scene: from `start` (seconds into the scene) until the next point. `fit` shows the whole frame. `ease` is how long the pan into this crop takes; 0 is a cut. */
 export interface CropPoint { start: number; crop_x: number; mode?: FrameMode; ease?: number }
-export interface Scene { framing_source?: 'auto' | 'manual' | null; framing_adjusted?: boolean; id: string; label: string; start: number; end: number; evidence: string; crop_x?: number | null; crop_track?: CropPoint[] | null }
+export interface Scene { framing_source?: 'auto' | 'manual' | null; framing_adjusted?: boolean; role?: 'main' | 'hook' | null; id: string; label: string; start: number; end: number; evidence: string; crop_x?: number | null; crop_track?: CropPoint[] | null }
 /** Index of the track point covering `time` (absolute seconds), or -1 without a track. */
 export function shotIndexAt(scene: Scene | undefined, time: number): number {
   const track = scene?.crop_track || []
@@ -59,13 +59,44 @@ export interface Packaging {
   cues: { start: number; end: number; text: string; original: string }[]
   speakers: { at: number; name: string; role: string }[]
   tags: { at: number; text: string }[]; tags_enabled: boolean; captions_enabled?: boolean
-  issue?: string; issue_enabled?: boolean
+  issue?: string; issue_enabled?: boolean; title_enabled?: boolean
   highlights: { at: number; text: string }[]
   burned_captions: boolean; fallback: boolean
   fallback_captions?: 'source' | 'translated' | null
   style?: 'classic' | 'boxed' | 'spotlight' | 'pop' | 'cinematic' | null
   mood?: 'calm' | 'serious' | 'bold' | 'warm' | 'playful' | null
   palette?: 'azure' | 'amber' | 'coral' | 'mint' | 'lemon' | 'rose' | 'lilac' | null
+}
+export interface AudioTrack {
+  id: string
+  kind: 'dubbing' | 'sfx' | 'bgm' | 'ambience'
+  language?: string
+  file_rel: string
+  clip_start?: number
+  gain_db?: number
+  muted?: boolean
+  provider?: string
+}
+export type HookAngle = 'contrarian' | 'result' | 'question'
+export interface HookVariant {
+  id: string
+  angle: HookAngle
+  text: string
+  recommended_style?: Draft['title_style']
+}
+export interface HookHighlight {
+  id: string
+  scene_id: string
+  start: number
+  end: number
+  clip_start: number
+  duration: number
+  quote: string
+  reason?: string
+}
+export interface HookPackage {
+  variants: HookVariant[]
+  highlights: HookHighlight[]
 }
 export interface Draft {
   id: string; title: string; hook: string; scenes: Scene[]; language: Language
@@ -77,6 +108,8 @@ export interface Draft {
   /** Automatic template packaging; kept as-is on save so edits never drop it. */
   html_template?: HtmlTemplateChoice | null
   packaging?: Packaging | null
+  /** Reserved multi-track audio stems for Seed Audio 1.5 dubbing / SFX / BGM. */
+  audio_tracks?: AudioTrack[] | null
 }
 export interface QaCheck { checker: 'avsync' | 'face' | 'loudness' | 'jitter' | 'ending'; outcome: 'pass' | 'fail' | 'skip'; bucket: string; duration_ms: number }
 export interface QaReport { schema_version: 1; mode: 'shadow'; duration_ms: number; checks: QaCheck[] }

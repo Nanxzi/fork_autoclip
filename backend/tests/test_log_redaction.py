@@ -1,5 +1,6 @@
 """Unified log redaction exit point: one Filter covers API, desktop, Celery, CLI."""
 import json
+import io
 import logging
 import os
 from pathlib import Path
@@ -39,6 +40,8 @@ def test_filter_redacts_gemini_key_url_in_msg_args_and_exception():
     ('{"api_key": "plainsecret99"}', "plainsecret99"),
     ("model=sk-1234567890abcdef", "1234567890abcdef"),  # X3: key pasted in model field
     ("x-goog-api-key: AIzaSyFAKE1234567890", "FAKE1234567890"),
+    ("x-goog-api-key: AQ.Ab8RN6FAKE1234567890", "Ab8RN6FAKE1234567890"),
+    ("failed with bare token AQ.Ab8RN6BARE9876543210 in body", "Ab8RN6BARE9876543210"),
 ])
 def test_filter_redacts_common_key_shapes(raw, secret):
     from backend.core.log_redaction import RedactingFilter
@@ -50,6 +53,28 @@ def test_filter_keeps_safe_text():
     from backend.core.log_redaction import RedactingFilter
     out = _emit(RedactingFilter(), "封面生图 provider=%s model=%s", "gemini", "gemini-2.5-flash-image")
     assert out == "封面生图 provider=gemini model=gemini-2.5-flash-image"
+
+
+@pytest.mark.stdlib_only
+def test_uvicorn_access_formatter_keeps_request_fields_and_redacts_secrets(capsys):
+    from uvicorn.logging import AccessFormatter
+    from backend.core.log_redaction import RedactingFilter
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(RedactingFilter())
+    handler.setFormatter(AccessFormatter(
+        '%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False))
+    record = logging.LogRecord(
+        'uvicorn.access', logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ('127.0.0.1:1234', 'GET', f'/api/v1/health/?key={SECRET}', '1.1', 200), None)
+    handler.handle(record)
+    # The same record can reach a second handler; redaction must remain idempotent.
+    handler.handle(record)
+    assert capsys.readouterr().err == ''
+    expected = '127.0.0.1:1234 - "GET /api/v1/health/?key=[REDACTED] HTTP/1.1" 200 OK'
+    assert stream.getvalue().splitlines() == [expected, expected]
+    assert SECRET not in logging.Formatter().format(record)
 
 
 _SCRIPT = """
