@@ -27,6 +27,8 @@ const LABELS: Record<FlagName, string> = {
   studio_workbench_v2: 'studio.workbench.open_workbench',
   studio_nle_export_v1: 'studio.nle.modeNle',
   studio_hook_studio_v1: 'studio.hook.title',
+  studio_motion_spec_v3: 'Motion Spec v3 动效引擎',
+  studio_auto_edit_v1: 'studio.autoEdit.title',
 }
 
 const VARIANT_LABELS: Record<string, string> = {
