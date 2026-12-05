@@ -954,10 +954,12 @@ def settle_generation(data):
         data['generation'].update(status=outcome, completed_variant_count=len(completed), finished_at=now(), not_redone_failed_count=outside)
         error = data['generation'].get('error') if outcome == 'failed' else None
         identity = attempt_identity(data.get('analysis'), data['generation'])
-        data['generation'].update(identity)
+        from backend.services.studio.failure_identity import carry_phase
+        phase_conn = carry_phase(data.get('analysis'), data['generation'])
+        data['generation'].update(identity, **phase_conn)
         screening = carry_screening(data.get('analysis'), data['generation'])  
         upstream = data['generation'].get('upstream_error_type')
-        data['analysis'] = {**identity, **screening, 'status': 'completed' if completed else 'failed', 'phase': 'rendering', 'run_id': (data.get('analysis') or {}).get('run_id'), 'outcome': outcome, 'created_at': now(), **({'error_code': code, 'failure_stage': 'render'} if code else {}), **({'upstream_error_type': upstream} if upstream else {}), **secondary, **({'error': error} if error else {})}
+        data['analysis'] = {**identity, **phase_conn, **screening, 'status': 'completed' if completed else 'failed', 'phase': 'rendering', 'run_id': (data.get('analysis') or {}).get('run_id'), 'outcome': outcome, 'created_at': now(), **({'error_code': code, 'failure_stage': 'render'} if code else {}), **({'upstream_error_type': upstream} if upstream else {}), **secondary, **({'error': error} if error else {})}
 
 
 def settle_attempt(data, kind='finish', previous=None, **kw):
@@ -999,6 +1001,16 @@ def settle_attempt(data, kind='finish', previous=None, **kw):
             if analysis_status in ('completed', 'failed', 'partial'):
                 generation['status'] = analysis_status
                 generation['finished_at'] = now()
+        return True
+    if kind == 'partial':
+        if terminal:
+            return False
+        context = {**(kw.get('context') or {}), **(attempt_identity(data.get('analysis'), generation) if kw.get('identify', True) else {})}
+        extra = {**(kw.get('route') or {}), **({} if kw.get('skipped') is None else {'skipped': kw['skipped']}), **({} if not kw.get('failure_stage') else {'failure_stage': kw['failure_stage']})}
+        if generation:
+            generation.update(status='partial', completed_variant_count=0, error=kw.get('error'), error_code=kw.get('error_code'), finished_at=now(), **{**context, **extra})
+        screening = carry_screening(data.get('analysis'), generation) if kw.get('carry', True) else {}
+        data['analysis'] = {**({} if kw.get('identify', True) else attempt_identity(data.get('analysis'), generation)), 'status': 'completed', 'outcome': 'partial', 'phase': kw.get('phase') or 'production', 'run_id': kw['run_id'] if 'run_id' in kw else (data.get('analysis') or {}).get('run_id'), 'message': kw.get('message') or kw.get('error'), 'error_code': kw.get('error_code'), **({} if kw.get('duration_ms') is None else {'duration_ms': kw['duration_ms']}), **({} if not kw.get('failure_stage') else {'failure_stage': kw['failure_stage']}), **context, **screening}
         return True
     if kind != 'fail' or terminal:
         return False

@@ -42,7 +42,8 @@ from backend.utils.ffmpeg_utils import get_ffmpeg_path
 
 logger = logging.getLogger(__name__)
 
-PACKAGES = ["opencv-python-headless>=4.10"]
+PACKAGES = ["opencv-python-headless>=4.10,<5"]
+MAX_CV2_MAJOR = 4  # OpenCV 5.0+ breaks PP-HumanSeg ONNX mask alignment
 MODEL = Path(__file__).resolve().parents[2] / "assets" / "models" / "face_detection_yunet_2023mar.onnx"
 IMPORT_NAME = "cv2"
 CUT_THRESHOLD = 0.3        # ffmpeg scene-change score that counts as a hard cut
@@ -121,6 +122,29 @@ def _purge_modules(before: set[str]) -> None:
             sys.modules.pop(name, None)
 
 
+def _cv2_major_version(cv2_mod: Any) -> int | None:
+    raw = str(getattr(cv2_mod, "__version__", "") or "").strip()
+    head = raw.split(".", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def is_supported_cv2(cv2_mod: Any) -> bool:
+    """True only for OpenCV 4.x (5.0+ shifts PP-HumanSeg ONNX output masks)."""
+    major = _cv2_major_version(cv2_mod)
+    return major is not None and major <= MAX_CV2_MAJOR
+
+
+def _runtime_has_unsupported_cv2_dist() -> str | None:
+    """Inspect framing-runtime dist-info metadata for cv2 >= 5.0 even if host cv2 is already imported."""
+    install_dir = get_install_dir()
+    for entry in install_dir.glob("opencv_python_headless-*.dist-info"):
+        ver = entry.name[len("opencv_python_headless-") : -len(".dist-info")]
+        head = ver.split(".", 1)[0]
+        if head.isdigit() and int(head) > MAX_CV2_MAJOR:
+            return ver
+    return None
+
+
 def reset_cv2_cache() -> None:
     global _cv2, _cv2_error
     with _cv2_lock:
@@ -128,11 +152,16 @@ def reset_cv2_cache() -> None:
 
 
 def load_cv2() -> Any | None:
-    """Import cv2 once; None when the on-demand component is missing or broken. Never raises."""
+    """Import cv2 once; None when the on-demand component is missing, broken, or >= 5.0. Never raises."""
     global _cv2, _cv2_error
     with _cv2_lock:
         if _cv2 is not _UNSET:
             return _cv2
+        bad_dist = _runtime_has_unsupported_cv2_dist()
+        if bad_dist:
+            _cv2, _cv2_error = None, f"unsupported_cv2_version:{bad_dist}"
+            logger.warning("人物识别组件检测到不兼容的 OpenCV %s (>= 5.0)，需自动重装 4.x", bad_dist)
+            return None
         ensure_on_path()
         os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")  # the DNN backend prints a harmless warning per detector
         before = set(sys.modules)
@@ -141,6 +170,14 @@ def load_cv2() -> Any | None:
                 return None  # not installed yet: do not cache, an install may follow
             import cv2  # installed on demand
             import numpy  # noqa: F401  # cv2 needs a working numpy; fail here, not mid-detection
+            if not is_supported_cv2(cv2):
+                ver = str(getattr(cv2, "__version__", "?"))
+                _purge_modules(before)
+                for mod_name in [n for n in sys.modules if n == "cv2" or n.startswith("cv2.")]:
+                    sys.modules.pop(mod_name, None)
+                _cv2, _cv2_error = None, f"unsupported_cv2_version:{ver}"
+                logger.warning("人物识别组件检测到不兼容的 OpenCV %s (>= 5.0)，需自动重装 4.x", ver)
+                return None
             _cv2, _cv2_error = cv2, ""
         except Exception as error:  # noqa: BLE001 - ImportError, OSError from a broken wheel, ...
             _purge_modules(before)
@@ -180,6 +217,9 @@ def get_status() -> dict[str, Any]:
         state["status"] = "installed" if is_installed() else "not_installed"
     state["size_mb"] = 45
     if state["status"] != "installed":
+        if _cv2_error.startswith("unsupported_cv2_version:"):
+            state["needs_reinstall"] = True
+            state["message"] = "检测到不兼容的 OpenCV 5.x，需自动重装 4.x 组件"
         left = cooldown_remaining()
         if left:
             state["cooldown_seconds"] = int(left)
@@ -288,7 +328,7 @@ def start_install(index_url: str | None = None, *, manual: bool = False) -> dict
     if is_installed():
         _set_state(status="installed", progress=100, message="已安装")
         return {"started": False, "message": "已安装"}
-    if not manual:
+    if not manual and not _cv2_error.startswith("unsupported_cv2_version:"):
         left = cooldown_remaining()
         if left > 0:
             logger.info("人物识别组件上次自动安装失败，%d 分钟内不再自动重试；本次竖屏用完整画面", int(left // 60) + 1)
@@ -1512,18 +1552,31 @@ def frame_observed(samples: list[dict[str, Any]], shot_start: float, shot_length
     return _with_ease(_steady(_absorb_short(points, shot_start, shot_length)))
 
 
-def scan_speakers(video: Path, scenes) -> list[dict[str, Any]]:
-    """Shots and sampled faces per scene: the expensive part, independent of the output window.
+_FRAMING_WORKER_SCRIPT = Path(__file__).with_name("framing_worker.py")
+_DETECT_CUTS_ORIG = detect_cuts
+_GRAB_SHOT_ORIG = _grab_shot
+_OBSERVE_PAIR_ORIG = _observe_pair
 
-    Each sample is `{offset, t, frontal, turned}`. A turned head still counts as a person, so a
-    shot of only the back of a head is framed (as fit) instead of being treated as footage with
-    nobody in it.
-    """
+
+def _run_worker_subprocess(cmd: list[str], *, timeout: float, env: dict[str, str]):
+    from backend.core import project_cancellation
+    if project_cancellation._current.get():
+        return project_cancellation.run(cmd, capture_output=True, timeout=timeout, check=False, env=env)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, check=False, env=env)
+
+
+def _scan_speakers_in_process(
+    video: Path,
+    scenes,
+    *,
+    scratch_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Run cut detection and YuNet face sampling in the current process."""
     if not is_installed():
         raise RuntimeError("人物识别组件未安装")
-    scans = []
-    with tempfile.TemporaryDirectory(prefix="ac-framing-") as temp:
-        folder = Path(temp)
+
+    def _run_in(folder: Path) -> list[dict[str, Any]]:
+        scans = []
         for scene in scenes:
             length = scene.end - scene.start
             shots = []
@@ -1553,7 +1606,78 @@ def scan_speakers(video: Path, scenes) -> list[dict[str, Any]]:
                     })
                 shots.append((shot_start, shot_end, samples))
             scans.append({"shots": shots, "faces": faces, "samples": grabbed})
-    return scans
+        return scans
+
+    if scratch_dir is not None:
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        return _run_in(scratch_dir)
+    with tempfile.TemporaryDirectory(prefix="ac-framing-") as temp:
+        return _run_in(Path(temp))
+
+
+def _scan_speakers_subprocess(video: Path, scenes) -> list[dict[str, Any]]:
+    """Execute ``_scan_speakers_in_process`` inside a short-lived isolated worker subprocess."""
+    import json
+    from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted
+
+    if not is_installed():
+        raise RuntimeError("人物识别组件未安装")
+    scene_list = list(scenes)
+    total_sec = sum(max(0.0, float(s.end) - float(s.start)) for s in scene_list)
+    timeout_sec = max(120.0, total_sec * 4.0 + 60.0)
+    payload = {
+        "video": str(video),
+        "scenes": [s.model_dump() if hasattr(s, "model_dump") else dict(s) for s in scene_list],
+    }
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONFAULTHANDLER": "1",
+        "OPENCV_LOG_LEVEL": "ERROR",
+        "AUTOCLIP_FRAMING_IN_PROCESS": "1",
+    }
+    with tempfile.TemporaryDirectory(prefix="ac-framing-worker-", ignore_cleanup_errors=True) as tmp_dir:
+        scan_dir = Path(tmp_dir) / "scan"
+        scan_dir.mkdir(parents=True, exist_ok=True)
+        payload["scratch_dir"] = str(scan_dir)
+        in_path = Path(tmp_dir) / "input.json"
+        out_path = Path(tmp_dir) / "output.json"
+        in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        cmd = [sys.executable, str(_FRAMING_WORKER_SCRIPT), "--input", str(in_path), "--output", str(out_path)]
+        try:
+            completed = _run_worker_subprocess(cmd, timeout=timeout_sec, env=env)
+        except (JobStopped, ProjectDeleted, ServiceRestarted):
+            raise
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"人物取景子进程超时（{int(timeout_sec)}s）") from exc
+        if completed.returncode != 0 or not out_path.is_file():
+            raise RuntimeError(f"人物取景子进程异常退出（exit={completed.returncode}）")
+        raw_scans = json.loads(out_path.read_text(encoding="utf-8"))
+    restored: list[dict[str, Any]] = []
+    for scan in raw_scans:
+        shots = [(float(shot[0]), float(shot[1]), shot[2]) for shot in (scan.get("shots") or [])]
+        restored.append({"shots": shots, "faces": int(scan.get("faces") or 0), "samples": int(scan.get("samples") or 0)})
+    return restored
+
+
+def scan_speakers(video: Path, scenes) -> list[dict[str, Any]]:
+    """Shots and sampled faces per scene: the expensive part, independent of the output window.
+
+    Runs in a short-lived isolated subprocess by default so native OpenCV/ONNX crashes
+    or OOM cannot terminate the main backend. Falls back to in-process execution inside
+    the worker itself (``AUTOCLIP_FRAMING_IN_PROCESS=1``) or when unit tests patch
+    internal detection helpers directly.
+    """
+    in_process_requested = (
+        os.getenv("AUTOCLIP_FRAMING_IN_PROCESS") == "1"
+        or detect_cuts is not _DETECT_CUTS_ORIG
+        or _grab_shot is not _GRAB_SHOT_ORIG
+        or _observe_pair is not _OBSERVE_PAIR_ORIG
+    )
+    if in_process_requested:
+        return _scan_speakers_in_process(video, scenes)
+    return _scan_speakers_subprocess(video, scenes)
 
 
 def auto_frame(video: Path, draft: Draft, source_w: int, source_h: int, *, window: tuple[int, int] | None = None,

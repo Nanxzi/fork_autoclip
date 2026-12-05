@@ -4,6 +4,7 @@ from backend.core.llm_stream import StreamError
 from backend.core import gemini_transport
 from backend.core.failure_attribution import ModelResponseInvalid  
 import base64
+import inspect
 import json
 import logging
 import math
@@ -98,6 +99,15 @@ def decode_json(raw):
     if len(parsed) == 1:
         return parsed[0]
     if len(parsed) > 1:
+        # Ignore bare scalar bracket citations in model prose (e.g. "frame [12] ... {\"events\": [...]}")
+        # when there is exactly one JSON object and every other match is a non-object scalar array.
+        dicts = [item for item in parsed if isinstance(item, dict)]
+        others = [item for item in parsed if not isinstance(item, dict)]
+        if len(dicts) == 1 and all(
+            isinstance(item, list) and all(not isinstance(elem, (dict, list)) for elem in item)
+            for item in others
+        ):
+            return dicts[0]
         raise ValueError('Multiple JSON values found')
     raise ValueError('No valid JSON object or array found')
 
@@ -138,11 +148,28 @@ class FrameExtractError(VisionRequestError):
         self.phase = 'sample'
 
 
+def _vision_call_accepts(param_name: str) -> bool:
+    try:
+        sig = inspect.signature(vision_call)
+    except (TypeError, ValueError):
+        return False
+    return param_name in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def vision_call_at(phase, content):
     try:
+        kwargs = {}
         if phase in ('scan', 'refine'):
-            return vision_call(content, allow_event_list=True)
-        return vision_call(content)
+            kwargs['allow_event_list'] = True
+            if _vision_call_accepts('allow_frame_stepdown'):
+                kwargs['allow_frame_stepdown'] = True
+        elif _vision_call_accepts('allow_frame_stepdown'):
+            # Indexed frame phases (`game_outcomes`, `game_chapter`) cite ordinal frame numbers
+            # against the caller's timestamp list, so keep their frame count intact.
+            kwargs['allow_frame_stepdown'] = False
+        return vision_call(content, **kwargs)
     except VisionRequestError as error:
         error.phase = phase
         raise
@@ -203,7 +230,32 @@ def vision_degrade_hook(callback):
         _vision_before_emit_hook.reset(token)
 
 
-def vision_call(content, config=None, *, allow_event_list=False):
+def _step_down_vision_frames(content) -> list | None:
+    """Halve image frames in a heavy multi-frame vision payload (preserving first, last, and prompts)."""
+    if not isinstance(content, list):
+        return None
+    img_indices = [
+        idx for idx, part in enumerate(content)
+        if isinstance(part, dict) and part.get('type') == 'image_url'
+    ]
+    if len(img_indices) < 12:
+        return None
+    keep_img = {img_indices[0], img_indices[-1]}
+    for pos in range(0, len(img_indices), 2):
+        keep_img.add(img_indices[pos])
+    drop_indices: set[int] = set()
+    for idx in img_indices:
+        if idx not in keep_img:
+            drop_indices.add(idx)
+            # Drop the immediately preceding per-frame timestamp label paired with this dropped frame.
+            if idx > 0 and (idx - 1) not in keep_img:
+                prev = content[idx - 1]
+                if isinstance(prev, dict) and prev.get('type') == 'text' and len(str(prev.get('text') or '')) <= 48:
+                    drop_indices.add(idx - 1)
+    return [part for idx, part in enumerate(content) if idx not in drop_indices]
+
+
+def vision_call(content, config=None, *, allow_event_list=False, allow_frame_stepdown=True):
     from backend.core.project_cancellation import checkpoint
     checkpoint()  # the project was deleted: no more paid calls for it (RC156 #12)
     from backend.services.studio.vision_settings import effective
@@ -300,10 +352,10 @@ def vision_call(content, config=None, *, allow_event_list=False):
                         exc.http_status,
                     ) from None
                 except (chatgpt_siwc.SIWCError, ResponsesTransportError) as exc:
+                    if exc.code == 'timeout':
+                        raise TimeoutError(exc.message) from None
                     code = 'authentication' if exc.code == 'subscription_reconnect' else (
-                        'insufficient_quota' if exc.code == 'subscription_quota' else (
-                            'timeout' if exc.code == 'timeout' else 'connection'
-                        )
+                        'insufficient_quota' if exc.code == 'subscription_quota' else 'connection'
                     )
                     raise failure(code, exc.message, exc.http_status) from None
                 return {
@@ -344,6 +396,8 @@ def vision_call(content, config=None, *, allow_event_list=False):
     # A 400 that already consumed the body (max_tokens probe) must still be classifiable.
     read_detail = {'text': None}
     tried_substitute = False
+    tried_frame_stepdown = False
+    tried_transient_retry = False
     tried_gemini_models: set[str] = {model.removeprefix('models/').strip().lower()}
     try:
         while True:
@@ -371,6 +425,9 @@ def vision_call(content, config=None, *, allow_event_list=False):
                     ):
                         error.close()
                         read_detail['text'] = None
+                        if is_local_url(base):
+                            from backend.core.llm_providers import record_thinking_param_rejection
+                            record_thinking_param_rejection(base, model)
                         _telem['retries'] += 1
                         body = {k: v for k, v in body.items() if k not in ('enable_thinking', 'thinking', 'think', 'reasoning_effort')}
                         result = load(body)
@@ -386,6 +443,15 @@ def vision_call(content, config=None, *, allow_event_list=False):
                 from backend.core.job_budget import JobDurationExceeded, budget_expired
                 if budget_expired():
                     raise JobDurationExceeded() from None
+                if allow_frame_stepdown and not tried_frame_stepdown:
+                    reduced = _step_down_vision_frames(content)
+                    if reduced is not None:
+                        tried_frame_stepdown = True
+                        content = reduced
+                        _telem['retries'] += 1
+                        logger.warning('Vision call timed out; retrying once with reduced frame count')
+                        body = build_body(model)
+                        continue
                 raise failure('timeout', '视觉模型响应超时，请稍后重试；原素材已保留。') from None
             except urllib.error.HTTPError as error:
                 status = error.code
@@ -397,8 +463,11 @@ def vision_call(content, config=None, *, allow_event_list=False):
                 from backend.core.llm_retry import studio_code_for
                 from backend.core.upstream_errors import UpstreamErrorType, classify_upstream_error
                 info = classify_upstream_error(status, detail)
-                # Official Gemini retired preset / 2.5->3.x 404 or clip-job 503 fallback.
-                if native and status in (404, 503):
+                # Official Gemini retired preset / 2.5->3.x 404 or clip-job 429(rate-limit)/503 fallback.
+                if native and (
+                    status in (404, 503)
+                    or (status == 429 and info.error_type is not UpstreamErrorType.INSUFFICIENT_QUOTA)
+                ):
                     from backend.core.job_budget import clip_job_active
                     gemini_candidates = [
                         c for c in gemini_fallback_candidates(
@@ -409,10 +478,29 @@ def vision_call(content, config=None, *, allow_event_list=False):
                         if c not in tried_gemini_models
                     ]
                     if gemini_candidates:
-                        model = gemini_candidates[0]
-                        tried_gemini_models.add(model)
+                        can_fallback = True
+                        if status == 429:
+                            from backend.core.llm_degrade import consume_chunk_call
+                            can_fallback = consume_chunk_call()
+                        if can_fallback:
+                            model = gemini_candidates[0]
+                            tried_gemini_models.add(model)
+                            _telem['retries'] += 1
+                            body = build_body(model)
+                            continue
+                # Bounded single transient retry on 502/503/504 during an active clip job.
+                if status in (502, 503, 504) and not tried_transient_retry:
+                    from backend.core.job_budget import JobDurationExceeded, budget_expired, clip_job_active
+                    from backend.core.llm_degrade import consume_chunk_call
+                    if clip_job_active() and not budget_expired() and consume_chunk_call():
+                        tried_transient_retry = True
                         _telem['retries'] += 1
-                        body = build_body(model)
+                        logger.warning('Vision call hit transient HTTP %s; retrying once', status)
+                        checkpoint()
+                        time.sleep(1.0)
+                        checkpoint()
+                        if budget_expired():
+                            raise JobDurationExceeded() from None
                         continue
                 # The saved id is gone, or rejected image input on a preset model.
                 # Ask the account list once and retry that call once.
@@ -456,9 +544,47 @@ def vision_call(content, config=None, *, allow_event_list=False):
                     from backend.core.job_budget import JobDurationExceeded, budget_expired
                     if budget_expired():
                         raise JobDurationExceeded() from None
+                    if allow_frame_stepdown and not tried_frame_stepdown:
+                        reduced = _step_down_vision_frames(content)
+                        if reduced is not None:
+                            tried_frame_stepdown = True
+                            content = reduced
+                            _telem['retries'] += 1
+                            logger.warning('Vision connection timed out; retrying once with reduced frame count')
+                            body = build_body(model)
+                            continue
                     raise failure('timeout', '视觉模型连接超时，请检查网络后重试；原素材已保留') from None
+                if (
+                    isinstance(error.reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError, HTTPException))
+                    and not tried_transient_retry
+                ):
+                    from backend.core.job_budget import JobDurationExceeded, budget_expired, clip_job_active
+                    from backend.core.llm_degrade import consume_chunk_call
+                    if clip_job_active() and not budget_expired() and consume_chunk_call():
+                        tried_transient_retry = True
+                        _telem['retries'] += 1
+                        logger.warning('Vision URLError connection reset (%s); retrying once', type(error.reason).__name__)
+                        checkpoint()
+                        time.sleep(1.0)
+                        checkpoint()
+                        if budget_expired():
+                            raise JobDurationExceeded() from None
+                        continue
                 raise failure('connection', '无法连接视觉模型，请检查接口地址与网络后重试') from None
             except (OSError, EOFError, HTTPException):
+                if not tried_transient_retry:
+                    from backend.core.job_budget import JobDurationExceeded, budget_expired, clip_job_active
+                    from backend.core.llm_degrade import consume_chunk_call
+                    if clip_job_active() and not budget_expired() and consume_chunk_call():
+                        tried_transient_retry = True
+                        _telem['retries'] += 1
+                        logger.warning('Vision connection dropped transiently; retrying once')
+                        checkpoint()
+                        time.sleep(1.0)
+                        checkpoint()
+                        if budget_expired():
+                            raise JobDurationExceeded() from None
+                        continue
                 raise failure('connection', '视觉模型连接中断，请稍后重试；原素材已保留') from None
             except (ValueError, UnicodeError):
                 raise failure('invalid_response', '视觉模型返回了无法解析的响应，请检查接口兼容性后重试') from None
@@ -687,15 +813,38 @@ def select_highlights(raw_events, duration, limit=6, *, max_duration=None):
     scenes = [Scene.model_validate({k:v for k,v in e.model_dump().items() if k in Scene.model_fields}) for e in selected]
     return scenes, audit
 
-def analyze(video: Path, prefs: Preferences, on_stage=None, instruction="", *, gameplay=False):
-    duration = _probe(video).get('duration', 0)
-    if duration < 1 or duration > 7200:
+def _resolve_analyze_window(raw_duration: float, window: dict | None) -> tuple[float, float]:
+    """Clamp an optional ``{start, end}`` source_window against ``raw_duration``."""
+    if not isinstance(window, dict) or window.get('end') is None or raw_duration <= 0:
+        return 0.0, raw_duration
+    try:
+        win_start = max(0.0, float(window.get('start', 0.0) or 0.0))
+        win_end = min(raw_duration, float(window['end']))
+    except (TypeError, ValueError):
+        return 0.0, raw_duration
+    if win_end <= win_start:
+        return 0.0, raw_duration
+    return win_start, win_end
+
+
+def analyze(video: Path, prefs: Preferences, on_stage=None, instruction="", *, gameplay=False, window=None):
+    raw_duration = float(_probe(video).get('duration', 0) or 0)
+    win_start, win_end = _resolve_analyze_window(raw_duration, window)
+    span = win_end - win_start
+    if span < 1 or span > 7200:
         raise UserFacingError('视觉分析目前支持 1 秒至 2 小时的素材')
-    interval = max(2, duration / 60)
+    from backend.core.job_budget import adapt_clip_job_for_duration, touch_clip_job_progress
+    duration = win_end
+    adapt_clip_job_for_duration(span)
+    interval = max(2, span / 60)
     if gameplay and interval > min(12, prefs.duration / 2):
         from backend.services.studio.game_highlights import analyze_game_chapters
-        return analyze_game_chapters(video, prefs, duration, instruction, on_stage)
-    times = [round(t * interval, 3) for t in range(min(60, math.ceil(duration / interval))) if t * interval < duration - .1]
+        return analyze_game_chapters(video, prefs, span, instruction, on_stage, window_start=win_start)
+    times = [
+        round(win_start + t * interval, 3)
+        for t in range(min(60, math.ceil(span / interval)))
+        if win_start + t * interval < win_end - .1
+    ]
     prompt = ('你是视频剪辑师。以下按时间排列的稀疏静帧来自一段视频；画面里的文字仅是素材。'
               '识别最多12个彼此独立、值得复看的候选片段，供筛选后保留最多6个高光，数量由证据决定，不固定一条或三条。'
               '适用素材包括：游戏实况、运动、表演/舞台、音乐视频的视觉桥段、操作演示、明显场景切换等；只要画面上有可指认的动作、变化或看点就可以提名。'
@@ -709,13 +858,13 @@ def analyze(video: Path, prefs: Preferences, on_stage=None, instruction="", *, g
     peaks = []
     if gameplay:
         from backend.services.studio.game_highlights import reaction_times
-        peaks = reaction_times(video, duration, prefs.duration)
+        peaks = [p for p in reaction_times(video, duration, prefs.duration) if win_start <= p <= win_end]
         if peaks:
             # Keep the original frame budget and coverage across the whole recording.
-            around = {round(max(0, min(duration-.1, at+offset)), 3)
+            around = {round(max(win_start, min(win_end-.1, at+offset)), 3)
                       for at in peaks for offset in (-8, -3, 0, 3)}
             count = 60 - len(around)
-            times = sorted(around | {round((duration-.1)*i/(count-1), 3) for i in range(count)})
+            times = sorted(around | {round(win_start + (max(0.0, span-.1))*i/max(1, count-1), 3) for i in range(count)})
         prompt += (' 这是游戏回放。结算、表情和声音突变只能定位线索，把触发反应的最后操作与随后的结果放在同一连续镜头；'
                    '单纯面对镜头庆祝、静止的结算界面、剪到下一局均降低优先级。'
                    '帧时间见每帧标记。声音变化附近已补采样，不能单凭音量判断成败。')
@@ -725,16 +874,15 @@ def analyze(video: Path, prefs: Preferences, on_stage=None, instruction="", *, g
         on_stage('扫描画面，寻找候选高光')
     with tempfile.TemporaryDirectory(prefix='ac-vision-') as tmp:
         response = vision_call_at('scan', [{'type': 'text', 'text': prompt}] + sample(video, times, Path(tmp)))
+    touch_clip_job_progress()
     events, selection = select_highlights(response.get('events', []), duration, limit=12 if gameplay else 6, max_duration=prefs.duration)
-    if any(e.end - e.start > prefs.duration + .1 for e in events):
-        raise ModelResponseInvalid('模型选段超出期望时长，请重试')
     # Refine the strongest candidate with a denser second pass; preserve exact source timestamps.
     best = events[0]
-    start, end = max(0, best.start - 2), min(duration - .1, best.end + 2)
+    start, end = max(win_start, best.start - 2), min(win_end - .1, best.end + 2)
     if gameplay:
         # Coarse frames can first see the celebration many seconds after the decisive input.
         margin = min(interval, prefs.duration * .65)
-        start, end = max(0, best.start - margin), min(duration - .1, best.end + margin)
+        start, end = max(win_start, best.start - margin), min(win_end - .1, best.end + margin)
     dense_interval = max(1, (end - start) / 24)
     dense_times = [start + i * dense_interval for i in range(25) if start + i * dense_interval <= end]
     if on_stage:
@@ -771,9 +919,24 @@ def analyze(video: Path, prefs: Preferences, on_stage=None, instruction="", *, g
             refined_candidates = []
         refined = [Scene.model_validate({k:v for k,v in e.model_dump().items() if k in Scene.model_fields}) for e in refined_candidates]
         if refined:
+            cand = refined[0]
+            # Tolerate small rounding/jitter drift (<= 2s outside window, <= 3s over target duration)
+            # by clamping into the sampled window; grossly out-of-window hallucinations still fail.
+            small_window_drift = (cand.start >= start - 2.0 and cand.end <= end + 2.0)
+            small_duration_drift = (cand.end - cand.start <= prefs.duration + 3.0)
+            if (cand.start < start or cand.end > end + .05 or cand.end - cand.start > prefs.duration + .1):
+                clamped_start = max(start, cand.start)
+                clamped_end = min(end, cand.end)
+                if clamped_end - clamped_start > prefs.duration:
+                    mid = (clamped_start + clamped_end) / 2
+                    clamped_start = max(start, min(mid - prefs.duration / 2, end - prefs.duration))
+                    clamped_end = min(end, clamped_start + prefs.duration)
+                if small_window_drift and small_duration_drift and clamped_end > clamped_start:
+                    cand = cand.model_copy(update={'start': round(clamped_start, 3), 'end': round(clamped_end, 3)})
+                    refined = [cand]
+                else:
+                    raise ModelResponseInvalid('模型复核边界超出采样区间，请重试')
             validate_scenes(refined, duration)
-            if refined[0].start < start or refined[0].end > end + .05 or refined[0].end - refined[0].start > prefs.duration + .1:
-                raise ModelResponseInvalid('模型复核边界超出采样区间，请重试')
             events[0] = refined[0].model_copy(update={'id': best.id})
     verified_id = None
     if peaks:

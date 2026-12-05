@@ -61,7 +61,7 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
   const input = value && typeof value === 'object' ? value : {}
   const out: Properties = { studio_schema_version: 2 }
   const enums: Record<string, string[]> = {
-    strategy_id: ['douyin', 'tiktok', 'instagram_reels', 'youtube_shorts', 'youtube_long', 'bilibili', 'xiaohongshu', 'original'],
+    strategy_id: ['douyin', 'xiaohongshu', 'wechat_channels', 'kuaishou', 'bilibili', 'tiktok', 'instagram_reels', 'youtube_shorts', 'youtube_long', 'x', 'linkedin', 'threads', 'bluesky', 'original'],
     material_origin: ['sample', 'user', 'obs', 'unknown'], layout: ['crop', 'fit', 'blur', 'window'],
     generation_reason: ['content_complete', 'platform_append', 'platform_ineligible'],
     trigger: ['auto', 'manual', 'portrait_preset', 'hover', 'focus', 'keyboard', 'button', 'select', 'paste', 'drop', 'radar', 'watch', 'initial', 'retry', 'variant_retry', 'append_platform'], framing_outcome: ['framed', 'no_detection'],
@@ -75,9 +75,9 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
     degrade_reason: ['vision_unavailable_subtitle_fallback', 'vision_invalid_subtitle_fallback', 'frame_extract_subtitle_fallback', 'source_too_long_subtitle_route'],
     subtitle_status: ['available', 'missing', 'invalid', 'unreadable', 'too_large'],
     outcome: ['success', 'error', 'partial', 'downgraded', 'skipped', 'recommended', 'manual', 'fallback', 'scheduled', 'inbox', 'unknown', 'auto_started'],
-    download_mode: ['native', 'browser'], gateway: ['bilibili', 'upload-post'],
+    download_mode: ['native', 'browser'], gateway: ['bilibili', 'upload-post', 'zernio', 'bluesky'],
     title_style: ['plain', 'impact', 'card', 'comic', 'neon', 'arena', 'editorial', 'pixel', 'frosted'],
-    share_target: ['copy_caption', 'use_case_discussion', 'copy_and_save', 'github_star'],
+    share_target: ['copy_caption', 'use_case_discussion', 'copy_and_save', 'github_star', 'creator_launcher'],
     output_rating: ['ready', 'needs_edit', 'unusable'],
     rating_trigger: ['card_dislike', 'post_download'],
     template: ['interview_zh', 'podcast_en', 'landscape', 'none', 'editorial', 'street', 'news', 'cinema', 'classic'],
@@ -92,7 +92,7 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
     input: ['mouse', 'keyboard'],
     error_kind: ['decode', 'stalled', 'unsupported', 'unknown'],
     encoder: ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_videotoolbox'],
-    downgrade_reason: ['none', 'over_budget', 'missing_runtime', 'intel_mac_unverified', 'rank', 'flag_off', 'capture', 'encode'],
+    downgrade_reason: ['none', 'over_budget', 'missing_runtime', 'intel_mac_unverified', 'rank', 'flag_off', 'aspect_mismatch', 'capture', 'encode'],
     failure_reason: ['none', 'capture', 'encode', 'runtime', 'timeout', 'unknown'],
     os: ['macos', 'windows', 'linux', 'unknown'],
     stage: ['pre_import', 'results_chip', 'editor'],

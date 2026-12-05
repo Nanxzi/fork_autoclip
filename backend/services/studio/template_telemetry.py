@@ -11,7 +11,7 @@ from backend.core.event_catalog import detect_os, normalize_os
 
 TEMPLATES = ('editorial', 'street', 'news', 'cinema', 'classic', 'interview_zh', 'podcast_en', 'landscape', 'none')
 ENCODERS = ('libx264', 'h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_videotoolbox')
-DOWNGRADE_REASONS = ('none', 'over_budget', 'missing_runtime', 'intel_mac_unverified', 'rank', 'flag_off', 'capture', 'encode')
+DOWNGRADE_REASONS = ('none', 'over_budget', 'missing_runtime', 'intel_mac_unverified', 'rank', 'flag_off', 'aspect_mismatch', 'capture', 'encode')
 FAILURE_REASONS = ('none', 'capture', 'encode', 'runtime', 'timeout', 'unknown')
 OPERATING_SYSTEMS = ('macos', 'windows', 'linux')
 OUTCOMES = ('success', 'error', 'partial', 'downgraded', 'skipped')
@@ -61,6 +61,9 @@ def host_facts() -> dict:
     return facts
 
 
+from backend.services.platform_strategy import ALL_STRATEGY_IDS
+
+
 def render_event(payload: dict | None) -> dict:
     """`studio_template_render_finished` properties. Unknown keys never pass through."""
     raw = payload or {}
@@ -75,10 +78,7 @@ def render_event(payload: dict | None) -> dict:
         'duration_ms': _millis(raw.get('duration_ms')),
         'failure_reason': _enum(raw.get('failure_reason'), FAILURE_REASONS),
         'outcome': _enum(_OUTCOME_CANON.get(raw.get('outcome'), raw.get('outcome')) if isinstance(raw.get('outcome'), str) else raw.get('outcome'), OUTCOMES),
-        'strategy_id': _enum(raw.get('strategy_id'), (
-            'douyin', 'tiktok', 'instagram_reels', 'youtube_shorts', 'youtube_long',
-            'bilibili', 'xiaohongshu', 'original',
-        )),
+        'strategy_id': _enum(raw.get('strategy_id'), ALL_STRATEGY_IDS),
     }
     flow_id = raw.get('flow_id')
     if isinstance(flow_id, str) and _TOKEN.match(flow_id):
