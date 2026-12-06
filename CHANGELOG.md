@@ -7,7 +7,67 @@
 
 ## [未发布]
 
-_（本周尚无改动）_
+### 要点
+
+#### English
+- **End-to-End Failover & Self-Healing Pipeline (`v1.7.0` Reliability Release)**: added bounded same-provider multi-candidate failover, cross-provider auto-escape across verified backup connections (with 401/402/429 pause-and-resume checkpoints), and durable post-analysis checkpoints with local LLM budget rescue so long jobs survive upstream spikes and restarts
+- **2-Second Save-Time JSON & Vision Probe + Certified Setup UI**: settings now verify real structured JSON and vision readiness in 2 seconds with one-click model autofix, highlight proven **Recommended · Proven** presets (keeping active sponsor disclosures transparent across all 20 locales), and gently warn on tiny/unstable models
+- **"Never Come Home Empty-Handed" Fallback Chain & Dual-Track ASR**: automatic platform auto-caption recovery, bidirectional cloud↔local ASR fallback, visual↔subtitle multimodal degradation, and a deterministic local quick-cut fallback slicer (clearly badged and tracked separately via `fallback_origin`) so creators always receive editable clips
+- **Desktop Environment, Download & Per-Clip Render Resilience**: added macOS/Windows wake locks, non-ASCII/long-path safe staging, `<2 GB` disk prechecks, a 5-tier YouTube client ladder with daily rate-limited `yt-dlp` hot updates & rollback, cached hardware-encoder probing, per-clip plain-safe retry with partial delivery, and a 30-scenario Hell Matrix release gate
+
+#### 中文
+- **全链路自动容错与断点自愈（`v1.7.0` 成功率总攻版）**：新增同服务商多候选模型自动故障转移、跨已验证备用商 2 跳自动逃生（含 401/402/429 断点暂停续跑）以及分析后持久化 `production_checkpoint` 与本地长片预算兜底抢救，大幅压低上游抽风与进程重启导致的中断失败
+- **配置保存 2 秒真实 JSON/视觉探活 + 认证推荐配置 UI**：保存设置时用极小 Token 实测真实结构化 JSON 与视觉能力并提供一键切换推荐模型；全 20 语言高亮「推荐 · 实测稳出」认证预设与清晰赞助标识，并对弱型号/不稳定模型给出温和提醒
+- **「永不空手而归」终极保底链与双轨转写互备**：无人工字幕时自动复用并清洗平台自动字幕，打通云端↔本地 ASR 互备与视觉↔字幕多模态降级；大模型持续输出异常时自动启用本地音频能量/语义保底切片（显式标注「快速保底成片 · 可编辑导出」并通过 `fallback_origin` 独立埋点观测）
+- **桌面环境自愈、下载 5 级梯子与逐片保底渲染**：新增 macOS/Windows 防休眠锁、非 ASCII/超长路径安全暂存、`<2 GB` 磁盘预检、YouTube 5 级客户端阶梯与每日限频 `yt-dlp` 热更新回滚、硬件编码器指纹持久化缓存、单片失败降级纯净成片重试与多片部分交付，并建立 30 场景地狱矩阵发版门禁
+
+### Fixes & Improvements
+
+- **Multi-Layer Provider Failover & Gateway Hardening (PR #877, #878, #893)**: Added bounded same-provider preset candidate failover on transient 400/429/5xx/timeout/invalid responses, cross-provider 2-hop escape across already-verified backup connections, 401/402/429 pause-and-resume checkpoints preserving SRT & Step 1–4 progress, and gateway compatibility fixes for PoYo, APIMart (`qwen3.8-flash` default), CometAPI (`gemini-2.5-flash` vision default), and Infistar.
+- **2-Second Save-Time Probe & Certified Setup UI (PR #880, #885, #896)**: Upgraded quick validation to verify real structured JSON (`json_incompatible`) and vision readiness with one-click recommended model switching; added client-side **Recommended · Proven** preset highlights, weak-model hints across all 20 locales, dual-metric Certified Setup SQL, and nightly provider E2E probing.
+- **Ultimate Fallback Chain, Auto-Captions, Checkpoints & Dual-Track ASR (PR #881, #882, #901, #902)**: Added same-language platform auto-caption recovery and deduplication; wired visual→subtitle fallback, minimal-prompt retry, and the deterministic `local_fallback_slicer` with explicit UI badge; added durable `production_checkpoint.json`, wider local LLM budgets (60m/180m/40m) with `JobDurationExceeded` rescue, cloud↔local ASR mutual fallback, subtitle→visual fallback, jittered `file_lock` backoff, and stdlib socketpair noise filtering.
+- **Desktop Environment, Download & Render Hardening + Sentry Sweep (PR #871, #875, #879, #888, #889, #890, #892, #894, #895, #897)**: Fixed Windows SIWC OAuth vision 401 and login polling races; split 15 black-box `validation` errors into explicit catalog codes; fixed `cloner.py` `ContextVar` concurrency, preview clamping, and `OSError`/SQLite retry guards; added Level-4 `libx264` fallback, cached hardware-encoder probe, per-clip plain-safe retry with partial delivery, desktop wake locks, ASCII staging, 5-tier YouTube `yt-dlp` ladder + atomic hot-update rollback, and the 30-scenario Hell Matrix gate (`scripts/verify_success_rate_matrix.py`).
+
+### 修复与改进
+
+- **多层服务商故障转移与中转网关兼容加固（PR #877、#878、#893）**：为预设模型补齐非鉴权/非欠费异常下的同商多候选切换、跨已验证备用商 2 跳逃生与 401/402/429 保留 SRT/Step1–4 断点续跑；修复 PoYo、APIMart（默认 `qwen3.8-flash`）、CometAPI（视觉默认 `gemini-2.5-flash`）与 Infistar 协议兼容问题。
+- **2 秒保存期探活与认证推荐配置 UI（PR #880、#885、#896）**：升级保存期快速探活为真实 JSON（`json_incompatible`）与视觉实测并支持一键切换推荐模型；全 20 语种接入「推荐 · 实测稳出」预设高亮与弱型号提示，同步落地认证配置分层 SQL 与每晚自动探活。
+- **终极保底切片、自动字幕、持久化断点与双轨 ASR（PR #881、#882、#901、#902）**：补齐平台自动字幕兜底清洗、视觉→纯字幕与极简 Prompt 重试、确定性本地保底切片器及卡片标注；新增 `production_checkpoint.json` 持久化断点、本地模型 60m/180m/40m 预算与超时抢救、云端↔本地 ASR 互备、字幕→视觉兜底、`file_lock` 抖动退避与 socketpair 噪声过滤。
+- **桌面环境自愈、下载/渲染加固与 Sentry 清零（PR #871、#875、#879、#888、#889、#890、#892、#894、#895、#897）**：根治 Windows SIWC OAuth 视觉 401 与登录轮询竞态；拆细 15 处黑盒 `validation` 错误码；修复模板克隆 `ContextVar` 并发竞态、预览时长边界与目录/SQLite 重试保护；新增第 4 级纯净 `libx264` 软编兜底、硬件编码缓存、单片纯净重试与部分交付、防休眠锁、ASCII 安全暂存、YouTube 5 级客户端阶梯热更新回滚以及 30 场景地狱矩阵门禁。
+
+## [1.6.9] - 2026-12-05
+
+### 要点
+
+#### English
+- Major **pipeline stability & crash-resilience upgrade**: isolated local transcription (`faster-whisper`) and 3D framing/matting into protected worker processes with automatic recovery after unexpected restarts, pre-render disk space guards, and tray stop/restart confirmation when jobs are active
+- Smarter **local AI, transcription & video link reliability**: auto-scaled local Ollama clip windows to `num_ctx` with automatic parameter fallback, widened Gemini 503/404 fallback, bidirectional Whisper/SenseVoice fallback with queued batch transcription, independent `yt-dlp` hot updates, and stale-proxy / YouTube download fallback
+- Added **Unified 13-Platform Publish Connectors**: connect and publish clips across 13 social platforms (via Zernio & Bluesky) with a streamlined platform picker
+- Improved **editing, rendering & usability**: preserve source framerates up to 60fps, respect explicit output language overrides, add one-click full subtitle copy, allow cancelling Whisper downloads and active runs, and harden editor saves & trim rebasing
+
+#### 中文
+- **主链路稳定性与防崩自愈全面升级**：本地转写与 3D 抠像/取景隔离至受保护子进程，异常重启后支持有界自动断点续跑，新增渲染前磁盘空间守卫与任务进行时的托盘启停二次确认
+- **本地模型、转写与链接下载容错加固**：本地 Ollama 自动按 `num_ctx` 缩放挑片窗口并自动剔除不兼容参数，拓宽 Gemini 503/404 回退链，Whisper 与 SenseVoice 双向自动兜底并支持批量排队转写，新增独立 `yt-dlp` 热更新通道与失效代理/YouTube 下载回退
+- **全新统一 13 平台一键发布连接器**：精简平台选择器并接入统一发布网关（支持 Zernio 与 Bluesky 覆盖 13 大主流社媒平台）
+- **剪辑、渲染与交互体验优化**：最高保留 60fps 原片帧率与成比例码率、严格遵循用户指定的输出语言、新增一键复制全文字幕、支持随时取消 Whisper 安装与停止运行中任务，并加固编辑器保存序列化与裁剪回写
+
+### Fixes & Improvements
+
+- **Crash Isolation & Bounded Auto-Resume (PR #852, #857, #859, #860, #862)**: Isolated `faster-whisper` transcription, ONNX `subject_matte`, and `cv2` framing into short-lived subprocess workers with live progress and graceful fallback so native crashes no longer take down the backend; added bounded automatic resume for interrupted runs after unexpected restarts; routed desktop tray stop/restart through `QuitGuard` confirmation; added a pre-render disk space guard before FFmpeg encodes.
+- **Pipeline Self-Repair, Chunk Splitting & Budget Resilience (PR #819, #821, #847, #848, #849, #850, #853, #861)**: Hardened structured LLM output self-repair and graceful degradation (#803); introduced progress-heartbeat adaptive job budgets and vision timeout frame step-down (#801); split oversized Step 1/Step 2 and clip-finder chunks on timeout or context-length errors; settled short-highlights-only runs as `partial` and auto-scaled local clip-finder windows to Ollama `num_ctx`; stripped unsupported Ollama thinking/response_format params on 400 and widened the Gemini 503/404 fallback chain; added vision transient/Gemini-429 retries, render `loudnorm`/static-crop fallbacks, wider HTML `ffv1` encode tail, and SIWC transient stream retries.
+- **ASR & Download Resilience (PR #820, #823, #837, #840, #841, #851, #858, #866, #867)**: Added independent `yt-dlp` hot-update channel, stale-proxy direct bypass, YouTube SABR client fallback, non-YouTube format fallback, and typed `PipelineFailure` preservation for unreadable/incomplete links; enabled bidirectional local Whisper/SenseVoice fallback, queued concurrent SenseVoice batch transcriptions (#856), PyAV-to-FFmpeg decode recovery, inline Whisper install gating and cancellation (#838), unsupported link submit feedback (#831), and `opencv-python-headless<5` runtime self-healing with 3D back-text head anchoring.
+- **Unified 13-Platform Publish Connectors (PR #832)**: Introduced unified Platform Connectors UX, streamlined `PlatformPicker`, and `PublishGateway` supporting Zernio and Bluesky across 13 social platforms.
+- **Editor, Render & Output Polish (PR #818, #822, #835, #839)**: Respected explicit user output language overrides (#815); preserved source framerate up to 60fps with proportional bitrate scaling; added one-click full subtitle copy and hardened `COMMIT_SAVED` boundaries; serialized in-flight editor saves, rebased cue trims, and logged sanitized render stderr (#824).
+- **Scheduled Provider Promotions & Docs Cleanup (PR #833, #836, #842, #843, #844)**: Added scheduled launch (`starts_at`) and auto-expiry (`ends_at`) windows for dynamic sponsor configs; migrated website links across 20 READMEs to `autoclip.tv` and pruned obsolete internal docs.
+
+### 修复与改进
+
+- **子进程防崩隔离与异常重启断点续跑（PR #852、#857、#859、#860、#862）**：将 `faster-whisper`、ONNX 人物抠像与 `cv2` 画面追踪隔离至短生命周期受控子进程并带实时进度与降级兜底，底层异常不再拖垮主后端；新增意外重启后的有界自动断点续跑、托盘停启 `QuitGuard` 二次确认以及渲染前磁盘空间守卫。
+- **主链路自愈、超长分片与自适应预算（PR #819、#821、#847、#848、#849、#850、#853、#861）**：加固结构化输出自修复与降级（#803）；引入进度心跳自适应任务预算与视觉超时降帧（#801）；对超长 Step 1/Step 2 与挑片窗口按超时/上下文超限自动拆分；仅产出短高光时结算为 `partial`，并按 Ollama `num_ctx` 自动缩放本地挑片窗口；补齐 Ollama 400 参数剥离、Gemini 503/404 扩链回退、视觉 429 重试、渲染 `loudnorm`/静态裁切降级、HTML `ffv1` 编码尾部宽容度与 SIWC 瞬断重试。
+- **本地转写与链接下载加固（PR #820、#823、#837、#840、#841、#851、#858、#866、#867）**：新增独立 `yt-dlp` 热更新通道、失效代理直连绕过、YouTube SABR 客户端回退与非 YouTube 格式兜底；实现本地 Whisper/SenseVoice 双向自动兜底、SenseVoice 批量并发排队转写（#856）、PyAV→FFmpeg 解码恢复、Whisper 安装/任务运行随时取消（#838）、不支持链接明确报错（#831）及 `opencv-python-headless<5` 运行时自愈。
+- **统一 13 平台发布连接器（PR #832）**：上线统一 Platform Connectors 交互、精简 `PlatformPicker` 及 `PublishGateway`（Zernio + Bluesky）。
+- **编辑器、高帧率渲染与输出语言优化（PR #818、#822、#835、#839）**：严格遵循用户显式指定的输出语言（#815）；保留最高 60fps 原片帧率并按比例缩放码率；新增一键复制全文字幕并加固 `COMMIT_SAVED` 边界；串行化编辑器并发保存、修正裁剪字幕偏移并记录脱敏渲染错误（#824）。
+- **定时配置窗口与文档整理（PR #833、#836、#842、#843、#844）**：支持动态服务商配置的定时上线（`starts_at`）与到期自动下线（`ends_at`）窗口；20 语 README 官网链接迁移至 `autoclip.tv` 并清理过时文档。
 
 ## [1.6.8] - 2026-12-03
 
@@ -1011,7 +1071,8 @@ _（本周尚无改动）_
 
 ### 链接
 
-- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.8...HEAD
+- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.9...HEAD
+- [1.6.9]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.8...v1.6.9
 - [1.6.8]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.6...v1.6.8
 - [1.6.6]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.5...v1.6.6
 - [1.6.5]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.4...v1.6.5

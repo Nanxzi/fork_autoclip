@@ -1,8 +1,10 @@
 """Render immutable draft snapshots using the existing ffmpeg layout/subtitle code."""
 from backend.core.failure_codes import UserFacingError
+import errno
 import logging
 import os
 import math
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -213,15 +215,15 @@ def _decoded_video_seconds(path, fps, expected) -> float:
     try:
         decoded = project_cancellation.run(
             [get_ffmpeg_path(), '-v', 'error', '-xerror', '-nostats', '-progress', 'pipe:1',
-             '-i', str(path), '-f', 'null', '-'],
+             '-i', str(path), '-fps_mode', 'passthrough', '-enc_time_base:v', 'demux', '-f', 'null', '-'],
             check=True, capture_output=True, timeout=max(120, (expected or 0) * 2))
     except (subprocess.CalledProcessError, OSError):
-        raise UserFacingError('渲染输出无效，请重新导出') from None
+        raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed') from None
     if (decoded.stderr or b'').strip():
-        raise UserFacingError('渲染输出无效，请重新导出')
+        raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
     _seconds, frames = _decoded_extent(decoded.stdout)
     if frames <= 0:
-        raise UserFacingError('渲染输出无效，请重新导出')
+        raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
     return frames / (fps if fps and fps > 0 else 30)
 
 
@@ -315,7 +317,7 @@ def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_out
         source_w, source_h = source_h, source_w
     w, h = {'portrait': (1080, 1920), 'landscape': (1920, 1080)}.get(draft.aspect, (source_w, source_h))
     if not w or not h:
-        raise UserFacingError('无法读取原视频尺寸')
+        raise UserFacingError('无法读取原视频尺寸', code='source_unreadable')
     w, h = int(w) // 2 * 2, int(h) // 2 * 2
     warnings = []
     draft = recover_empty_packaging(project_id, draft, warnings)
@@ -360,6 +362,58 @@ def _canvas_matches_frame(spec, width: int, height: int) -> bool:
     return 'square' in aspects
 
 
+_MIN_RENDER_DISK_BYTES = 256 * 1024 * 1024
+_MAX_RENDER_DISK_BYTES = 1024 * 1024 * 1024
+_RENDER_BYTES_PER_SEC = 2 * 1024 * 1024
+_DISK_FULL_TOKENS = (
+    'no space left on device',
+    'not enough space on the disk',
+    'disk full',
+    'enospc',
+)
+
+
+def _stderr_indicates_disk_full(stderr: str | None) -> bool:
+    low = (stderr or '').lower()
+    return any(tok in low for tok in _DISK_FULL_TOKENS)
+
+
+def _existing_ancestor(path: Path) -> Path:
+    cur = Path(path)
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    return cur
+
+
+def _check_render_disk_space(project_id: str, duration_sec: float) -> None:
+    """Fail fast with ENOSPC before FFmpeg/HTML capture if output or temp drive is critically low (Wave 1 1-8)."""
+    required = min(
+        _MAX_RENDER_DISK_BYTES,
+        max(_MIN_RENDER_DISK_BYTES, int(max(0.0, float(duration_sec or 0.0)) * _RENDER_BYTES_PER_SEC)),
+    )
+    checked: set[Path] = set()
+    for candidate in (directory(project_id), Path(tempfile.gettempdir())):
+        target = _existing_ancestor(candidate)
+        if target in checked:
+            continue
+        checked.add(target)
+        try:
+            free_bytes = int(shutil.disk_usage(target).free)
+        except OSError:
+            continue
+        if free_bytes < required:
+            free_mb = max(0, free_bytes // (1024 * 1024))
+            req_mb = max(1, required // (1024 * 1024))
+            logger.warning(
+                'Pre-render disk space guard triggered: path=%s free_mb=%d required_mb=%d',
+                target, free_mb, req_mb,
+            )
+            raise OSError(
+                errno.ENOSPC,
+                f'磁盘可用空间不足（剩余约 {free_mb} MB，至少需要 {req_mb} MB），请清理磁盘空间后重试。',
+            )
+
+
 def _encode_draft(
     project_id, video, draft, job_id, progress, info, w, h, warnings, keep_audio,
     entries, hook, font, *, brand_outro, html_template, html_fallback, features, safe_area,
@@ -367,6 +421,7 @@ def _encode_draft(
 ):
     """ffmpeg / HTML overlay wall clock. Paused from the clip-job model budget (P1 #8)."""
     from backend.services import video_encoder
+    _check_render_disk_space(project_id, sum(audio.scene_duration(scene) for scene in draft.scenes))
     target_fps = video_encoder.resolve_target_fps(info.get('fps'))
     packaged = draft.packaging is not None
     overlay_path = None
@@ -667,6 +722,8 @@ def _encode_draft(
                             return project_cancellation.run(full, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=max(180, length * 20), **priority)
 
                         proc = video_encoder.run_with_fallback(build, run)
+                        if proc.returncode and _stderr_indicates_disk_full(proc.stderr):
+                            raise OSError(errno.ENOSPC, '磁盘空间不足，无法写入渲染文件')
                         if proc.returncode and scene_overlay:
                             # One classic retry for the whole clip. An encoder miss must not fail the export.
                             from backend.services.studio.packaging_html import OverlayJob
@@ -710,6 +767,8 @@ def _encode_draft(
                                 degrade_note = '字幕或标题滤镜渲染失败，已降级为纯净成片'
                                 if degrade_note not in warnings:
                                     warnings.append(degrade_note)
+                            elif _stderr_indicates_disk_full(fallback_proc.stderr):
+                                raise OSError(errno.ENOSPC, '磁盘空间不足，无法写入渲染文件')
                         if proc.returncode and not scene_overlay and draft.layout == 'crop':
                             static_built = _build_filter(req, spec, None, None, None, draft.subtitle_style)
                             if static_built:
@@ -742,6 +801,45 @@ def _encode_draft(
                                     degrade_note = '动态构图渲染失败，已降级为居中构图成片'
                                     if degrade_note not in warnings:
                                         warnings.append(degrade_note)
+                                elif _stderr_indicates_disk_full(static_proc.stderr):
+                                    raise OSError(errno.ENOSPC, '磁盘空间不足，无法写入渲染文件')
+                        if proc.returncode and not scene_overlay:
+                            # Level 4 ultimate safe software fallback (PYTHON-FASTAPI-6D):
+                            # strip complex filtergraphs, hardware encoders, and anullsrc mixing
+                            # so odd dimensions / broken SAR / Windows encoder quirks still export.
+                            sw = max(2, w - (w % 2))
+                            sh = max(2, h - (h % 2))
+                            safe_vf = (
+                                f'scale={sw}:{sh}:force_original_aspect_ratio=decrease,'
+                                f'pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p'
+                            )
+                            safe_base = [
+                                get_ffmpeg_path(), '-v', 'error', *render_limits.input_args(),
+                                '-ss', str(scene.start), '-i', str(video),
+                                '-t', str(duration),
+                                '-vf', safe_vf,
+                                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+                                '-r', str(target_fps),
+                                *render_limits.output_args(),
+                            ]
+                            safe_audio_args = (
+                                ['-map', '0:v:0', '-map', '0:a:0?', '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2']
+                                if keep_audio else ['-map', '0:v:0', '-an']
+                            )
+                            logger.warning('Classic scene %d failed; retrying with ultimate software compatibility fallback', i)
+                            safe_proc = run([*safe_base, *safe_audio_args, '-y', str(clip_path)])
+                            if safe_proc.returncode and _stderr_indicates_disk_full(safe_proc.stderr):
+                                raise OSError(errno.ENOSPC, '磁盘空间不足，无法写入渲染文件')
+                            if safe_proc.returncode and keep_audio:
+                                logger.warning('Software compatibility fallback with audio failed on scene %d; retrying video-only', i)
+                                safe_proc = run([*safe_base, '-map', '0:v:0', '-an', '-y', str(clip_path)])
+                                if safe_proc.returncode and _stderr_indicates_disk_full(safe_proc.stderr):
+                                    raise OSError(errno.ENOSPC, '磁盘空间不足，无法写入渲染文件')
+                            if safe_proc.returncode == 0:
+                                proc = safe_proc
+                                degrade_note = '复杂渲染失败，已自动降级为兼容模式成片'
+                                if degrade_note not in warnings:
+                                    warnings.append(degrade_note)
                         if proc.returncode:
                             raise RuntimeError('渲染镜头失败：' + proc.stderr[-600:])
                         parts.append(clip_path)
@@ -749,6 +847,16 @@ def _encode_draft(
                     break
                 except (project_cancellation.ProjectDeleted, project_cancellation.JobStopped):
                     raise
+                except OSError as os_err:
+                    if getattr(os_err, 'errno', None) in {errno.ENOSPC, errno.EDQUOT, errno.EROFS} or getattr(os_err, 'winerror', None) in {112, 39}:
+                        raise
+                    if overlay_path is None or overlay_retried:
+                        raise
+                    from backend.services.studio.packaging_html import OverlayJob
+                    packaging_html.report_overlay_failure(os_err)
+                    overlay_path = None
+                    overlay_job = OverlayJob(None, 'classic', True, 'capture', 'capture', 'downgraded', requested_template=html_template or 'classic')
+                    overlay_retried = True
                 except HtmlRetry:
                     if overlay_retried:
                         raise RuntimeError('渲染镜头失败') from None
@@ -808,7 +916,7 @@ def _encode_draft(
                 body_fps = body_probe.get('fps') or target_fps
                 body_seconds = _decoded_video_seconds(partial, body_fps, sum(durations))
                 if body_seconds < sum(durations) - _tolerance(body_fps):
-                    raise UserFacingError('渲染输出无效，请重新导出')
+                    raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
             if features:
                 from backend.services.studio.motion_spec_v3 import motion_spec_v3_enabled
                 if motion_spec_v3_enabled(features) and draft.aspect == 'portrait':
@@ -842,7 +950,7 @@ def _encode_draft(
         if (not ready.is_file() or ready.stat().st_size == 0 or
                 not math.isfinite(duration) or duration <= 0 or
                 not validated.get('width') or not validated.get('height')):
-            raise UserFacingError('渲染输出无效，请重新导出')
+            raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
         # probe metadata survives a truncated mp4 (faststart moov up front); only a
         # full decode proves every frame is readable before the file replaces the saved video.
         # a clean cut at a packet boundary decodes without errors but short, so the
@@ -854,19 +962,28 @@ def _encode_draft(
         if (decoded_seconds < duration - tolerance
                 or decoded_seconds < sum(durations) - tolerance
                 or (outro_applied and body_seconds is not None and decoded_seconds <= body_seconds)):
-            raise UserFacingError('渲染输出无效，请重新导出')
+            raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
         # with the outro, the total must match body + the outro actually used
         # (|decoded - (body + outro)| <= 0.5 s); container metadata alone can look normal.
         # an applied outro always carries a positive duration; never skip the check.
         outro_seconds = outro_report.get('outro_seconds') if outro_applied else None
         if outro_applied and (not isinstance(outro_seconds, (int, float)) or not math.isfinite(outro_seconds) or outro_seconds <= 0):
-            raise UserFacingError('渲染输出无效，请重新导出')
+            raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
         if (outro_applied and body_seconds is not None
                 and abs(decoded_seconds - (body_seconds + outro_seconds)) > 0.5):
-            raise UserFacingError('渲染输出无效，请重新导出')
+            raise UserFacingError('渲染输出无效，请重新导出', code='frame_extract_failed')
         project_cancellation.checkpoint(project_id)
         _replace_output(ready, output)
         result = {'title': draft.title, 'duration': duration, 'width': w, 'height': h, 'warnings': warnings, 'outro_applied': outro_applied}
+        try:
+            from backend.services.studio import framing as _framing
+            track_path = out_dir / f'{job_id}.framing_track.json'
+            src_w = int(info.get('width') or w)
+            src_h = int(info.get('height') or h)
+            _framing.export_framing_track(draft, src_w, src_h, window=(w, h), fps=10.0, out_path=track_path)
+            result['framing_track_path'] = str(track_path)
+        except Exception as _track_exc:  # noqa: BLE001
+            logger.debug('Framing track sidecar export skipped: %s', _track_exc)
         if overlay_job is not None:
             from backend.services import video_encoder
             result['template_render'] = _template_report(overlay_job, video_encoder.encoder())

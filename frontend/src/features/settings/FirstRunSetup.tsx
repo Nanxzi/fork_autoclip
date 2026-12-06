@@ -263,6 +263,17 @@ export default function FirstRunSetup({ onStatus, openRequest = 0 }: { onStatus?
             <Btn size="sm" disabled={m.saving || !model?.trim()} onClick={() => void saveConnection(true)}>{t('连接并保存')}</Btn>
           </details>}
           {m.error && <p className="studio-error" role="alert">{m.error}</p>}
+          {m.suggestedModelFix?.connectionId === main.id && (
+            <div style={{ marginTop: 8 }}>
+              <Btn size="sm" variant="cta" disabled={m.saving} onClick={async () => {
+                setConnectingAttempt(true)
+                const result = await m.applySuggestedModelFix?.()
+                if (result?.ok && !result.validationFailed) setConnectingAttempt(false)
+              }}>
+                {t('一键切换为 {{model}} 并重测', { model: m.suggestedModelFix.recommendedModel })}
+              </Btn>
+            </div>
+          )}
         </> : <>
           <div className="ac-choice-list" role="radiogroup" aria-label={t('选择 AI 服务商')}>
             {choices.map(id => {
@@ -279,11 +290,23 @@ export default function FirstRunSetup({ onStatus, openRequest = 0 }: { onStatus?
                   <b>
                     {title()}
                     {customBadge !== undefined
-                      ? (customBadge ? <span className="ac-badge">{customBadge}</span> : null)
+                      ? (
+                        <>
+                          {customBadge ? <span className="ac-badge">{customBadge}</span> : null}
+                          {promoted && !dynamic && <span className="ac-badge" data-promo="sponsor">{t('settings.providers.badge.sponsor')}</span>}
+                        </>
+                      )
                       : (
                         <>
                           {promotionRecommends(id) && <span className="ac-badge">{t('推荐')}</span>}
-                          {promoted && !promotionRecommends(id) && offerText && <span className="ac-badge">{dynamic ? offerText : `${t('赞助')} · ${offerText}`}</span>}
+                          {promoted && !dynamic && promotionRecommends(id) && (
+                            <span className="ac-badge" data-promo="sponsor">{t('settings.providers.badge.sponsor')}</span>
+                          )}
+                          {promoted && !promotionRecommends(id) && offerText && (
+                            <span className="ac-badge" data-promo="sponsor">
+                              {dynamic ? offerText : `${t('赞助')} · ${offerText}`}
+                            </span>
+                          )}
                         </>
                       )}
                   </b>

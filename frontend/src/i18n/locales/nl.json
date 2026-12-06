@@ -481,6 +481,8 @@
   "确认删除": "Verwijderen bevestigen",
   "确定要删除这个任务吗？删除后无法恢复。": "Deze taak verwijderen? Dit kan niet ongedaan worden gemaakt.",
   "任务已删除: {{value1}}": "Taak verwijderd: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Dit model gaf geen betrouwbare gestructureerde JSON terug. Schakel over naar een aanbevolen model voordat je genereert.",
+  "一键切换为 {{model}} 并重测": "Overschakelen naar {{model}} en opnieuw testen",
   "任务名称": "Taaknaam",
   "执行中": "Actief",
   "当前步骤": "Huidige stap",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "Opmaak is onvolledig; ondertitels zijn momenteel niet beschikbaar",
   "包装未能完整生成，已使用原字幕": "Opmaak was onvolledig, dus worden de oorspronkelijke ondertitels gebruikt",
   "整条视频顶部显示，第二行为强调色。": "Bovenaan de hele video weergegeven; de tweede regel gebruikt de accentkleur.",
+  "快速保底成片 · 可编辑导出": "Snelle noodmontage · bewerkbaar & exporteerbaar",
   "开头约 3 秒显示。": "Ongeveer 3 seconden aan het begin weergegeven.",
   "标题第 {{n}} 行": "Titelregel {{n}}",
   "第一行": "Eerste regel",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Select global publishing gateway",
   "publish.connectors.upload_post_desc": "Supports multi-platform instant publish, scheduling, and multi-profile account groups (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Genereren stoppen",
-  "已手动停止处理，可随时重试。": "Verwerking handmatig gestopt. Je kunt het op elk moment opnieuw proberen."
+  "已手动停止处理，可随时重试。": "Verwerking handmatig gestopt. Je kunt het op elk moment opnieuw proberen.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Voortgang opgeslagen. Waardeer op of wissel van API-sleutel en klik op Doorgaan om vanaf het controlepunt te hervatten.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "Ondertiteltranscriptie is tijdelijk niet beschikbaar; automatisch overgeschakeld op visuele analyse om door te gaan.",
+  "settings.certified.badge": "Aanbevolen · Bewezen",
+  "settings.certified.weak_model_hint": "Dit model loopt vaker vast of geeft ongeldige uitvoer bij gestructureerde clipanalyse. Kies voor hogere betrouwbaarheid een model met Aanbevolen · Bewezen."
 }

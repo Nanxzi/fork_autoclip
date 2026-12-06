@@ -193,33 +193,23 @@ def _decode_audio_via_ffmpeg(video_path: Path, clock, cause: BaseException):
     import numpy as np
     from backend.core import project_cancellation
 
+    from backend.core.desktop_env_guard import ffmpeg_asr_extract_args, short_ascii_workdir, stage_safe_media_input
+
     left = clock.remaining()
     if left <= 0:
         clock.check()
-    with tempfile.TemporaryDirectory(prefix='autoclip-whisper-pcm-', ignore_cleanup_errors=True) as tmp_dir:
-        wav_path = Path(tmp_dir) / 'audio.wav'
+    with short_ascii_workdir(prefix='wsp') as tmp_dir:
+        safe_src = stage_safe_media_input(video_path, tmp_dir)
+        wav_path = tmp_dir / 'audio.wav'
         max_file_bytes = _MAX_FFMPEG_PCM_BYTES + 4096
         try:
             decoded = project_cancellation.run(
-                [
-                    get_ffmpeg_path(),
-                    '-nostdin',
-                    '-v',
-                    'error',
-                    '-y',
-                    '-i',
-                    str(video_path),
-                    '-vn',
-                    '-ac',
-                    '1',
-                    '-ar',
-                    '16000',
-                    '-c:a',
-                    'pcm_s16le',
-                    '-fs',
-                    str(max_file_bytes),
-                    str(wav_path),
-                ],
+                ffmpeg_asr_extract_args(
+                    safe_src,
+                    wav_path,
+                    ffmpeg_bin=get_ffmpeg_path(),
+                    max_file_bytes=max_file_bytes,
+                ),
                 capture_output=True,
                 timeout=left,
                 check=False,
@@ -1576,7 +1566,32 @@ def generate_subtitle_for_video(video_path: Path, output_path: Optional[Path] = 
             enable_fallback = False
     if method == 'auto' and selection and selection.provider == 'cloud':
         from backend.services.cloud_transcription import transcribe
-        return transcribe(Path(video_path), output_path, model_settings, language, timeout)
+        try:
+            return transcribe(Path(video_path), output_path, model_settings, language, timeout)
+        except Exception as cloud_err:  # noqa: BLE001
+            from backend.core import project_cancellation
+            if isinstance(cloud_err, (project_cancellation.JobStopped, project_cancellation.ProjectDeleted, project_cancellation.ServiceRestarted)):
+                raise
+            if caller_forbade_fallback:
+                raise
+            if isinstance(cloud_err, SpeechRecognitionError) and not _is_fallback_eligible_speech_error(cloud_err):
+                raise
+            # Mutual ASR fallback: cloud ASR error/timeout -> ready local SenseVoice -> ready local Whisper
+            try:
+                from backend.services import sensevoice_runtime
+                if sensevoice_runtime.status().get('status') == 'ready':
+                    logger.warning('Cloud ASR failed (%s); falling back to local SenseVoice', type(cloud_err).__name__)
+                    return _run_sensevoice_local('cloud_asr_fallback')
+            except Exception:  # noqa: BLE001
+                pass
+            fallback_model = _local_whisper_ready_model(model)
+            if fallback_model:
+                logger.warning('Cloud ASR failed (%s); falling back to local Whisper model=%s', type(cloud_err).__name__, fallback_model)
+                method = 'whisper_local'
+                model = fallback_model
+                enable_fallback = False
+            else:
+                raise
     local_selected = bool(selection and selection.provider == 'whisper_local')
     if method == 'auto' and local_selected:
         method = 'whisper_local'

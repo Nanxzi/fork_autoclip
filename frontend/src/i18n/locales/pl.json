@@ -481,6 +481,8 @@
   "确认删除": "Potwierdź usunięcie",
   "确定要删除这个任务吗？删除后无法恢复。": "Usunąć to zadanie? Tej operacji nie można cofnąć.",
   "任务已删除: {{value1}}": "Usunięto zadanie: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Ten model nie zwrócił poprawnie ustrukturyzowanego JSON. Przed generowaniem przełącz się na zalecany model.",
+  "一键切换为 {{model}} 并重测": "Przełącz na {{model}} i przetestuj ponownie",
   "任务名称": "Nazwa zadania",
   "执行中": "Uruchomiono",
   "当前步骤": "Bieżący krok",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "Oprawa jest niekompletna; napisy są obecnie niedostępne",
   "包装未能完整生成，已使用原字幕": "Oprawa była niekompletna, więc użyto oryginalnych napisów",
   "整条视频顶部显示，第二行为强调色。": "Wyświetlane u góry przez cały film; drugi wiersz używa koloru akcentu.",
+  "快速保底成片 · 可编辑导出": "Szybkie cięcie zapasowe · do edycji i eksportu",
   "开头约 3 秒显示。": "Wyświetlane przez ok. 3 sekundy na początku.",
   "标题第 {{n}} 行": "Wiersz tytułu {{n}}",
   "第一行": "Pierwszy wiersz",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Select global publishing gateway",
   "publish.connectors.upload_post_desc": "Supports multi-platform instant publish, scheduling, and multi-profile account groups (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Zatrzymaj generowanie",
-  "已手动停止处理，可随时重试。": "Przetwarzanie zatrzymane ręcznie. Możesz spróbować ponownie w dowolnym momencie."
+  "已手动停止处理，可随时重试。": "Przetwarzanie zatrzymane ręcznie. Możesz spróbować ponownie w dowolnym momencie.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Postęp zapisany. Doładuj konto lub zmień klucz API, a następnie kliknij Kontynuuj, aby wznowić od punktu kontrolnego.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "Transkrypcja napisów jest chwilowo niedostępna; automatycznie przełączono na analizę wizualną, aby kontynuować.",
+  "settings.certified.badge": "Zalecany · Sprawdzony",
+  "settings.certified.weak_model_hint": "Ten model częściej przekracza limit czasu lub zwraca błędny format podczas analizy klipów. Aby uzyskać stabilniejsze wyniki, wybierz model Zalecany · Sprawdzony."
 }

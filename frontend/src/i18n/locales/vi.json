@@ -481,6 +481,8 @@
   "确认删除": "Xác nhận xóa",
   "确定要删除这个任务吗？删除后无法恢复。": "Xóa tác vụ này? Hành động này không thể hoàn tác.",
   "任务已删除: {{value1}}": "Đã xóa tác vụ: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Mô hình này không trả về JSON có cấu trúc ổn định. Hãy chuyển sang mô hình được đề xuất trước khi tạo.",
+  "一键切换为 {{model}} 并重测": "Chuyển sang {{model}} và kiểm tra lại",
   "任务名称": "Tên tác vụ",
   "执行中": "Đang chạy",
   "当前步骤": "Bước hiện tại",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "Đóng gói chưa hoàn chỉnh; phụ đề tạm thời không khả dụng",
   "包装未能完整生成，已使用原字幕": "Đóng gói chưa hoàn chỉnh nên đã dùng phụ đề gốc",
   "整条视频顶部显示，第二行为强调色。": "Hiển thị ở phía trên suốt video; dòng thứ hai dùng màu nhấn.",
+  "快速保底成片 · 可编辑导出": "Cắt nhanh dự phòng · có thể chỉnh sửa & xuất",
   "开头约 3 秒显示。": "Hiển thị khoảng 3 giây ở phần mở đầu.",
   "标题第 {{n}} 行": "Dòng tiêu đề {{n}}",
   "第一行": "Dòng đầu tiên",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Select global publishing gateway",
   "publish.connectors.upload_post_desc": "Supports multi-platform instant publish, scheduling, and multi-profile account groups (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Dừng tạo video",
-  "已手动停止处理，可随时重试。": "Đã dừng xử lý thủ công. Bạn có thể thử lại bất cứ lúc nào."
+  "已手动停止处理，可随时重试。": "Đã dừng xử lý thủ công. Bạn có thể thử lại bất cứ lúc nào.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Đã lưu tiến trình. Nạp tiền hoặc đổi API key rồi nhấn Tiếp tục để chạy tiếp từ điểm dừng.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "Nhận dạng phụ đề tạm thời không khả dụng; đã tự động chuyển sang phân tích hình ảnh để tiếp tục.",
+  "settings.certified.badge": "Khuyên dùng · Ổn định",
+  "settings.certified.weak_model_hint": "Mô hình này dễ gặp quá thời gian hoặc lỗi định dạng khi cắt video có cấu trúc. Để ổn định hơn, hãy ưu tiên mô hình có nhãn Khuyên dùng · Ổn định."
 }

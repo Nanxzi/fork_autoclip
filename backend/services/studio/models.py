@@ -243,6 +243,7 @@ class Draft(BaseModel):
     revision: int = Field(default=1, ge=1)
     updated_at: str = ''
     origin: str = 'manual'
+    fallback_origin: Literal['local_quick_cut'] | None = None
     parent_draft_id: str | None = Field(default=None, pattern=r'^[a-zA-Z0-9_-]+$', max_length=100)
     parent_revision: int | None = Field(default=None, ge=1)
     # Frozen import choice for standalone drafts. Platform versions own their render settings.
@@ -405,7 +406,7 @@ class ImportOptions(BaseModel):
     aspect: Literal['original', 'portrait', 'landscape'] | None = None
     duration: int | None = Field(default=None, ge=10, le=120)
     instruction: str = Field(default='', max_length=1000)
-    platforms: list[str] = Field(default_factory=lambda: ['douyin'], min_length=1, max_length=8)
+    platforms: list[str] = Field(default_factory=lambda: ['douyin'], min_length=1, max_length=16)
     auto_start: bool = False
     portrait_style: Literal['auto', 'interview', 'podcast'] = 'auto'
     portrait_layout: Literal['auto', 'crop', 'blur'] = 'auto'
@@ -433,7 +434,7 @@ class ImportOptions(BaseModel):
 
 class AppendPlatformsRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    platforms: list[str] = Field(min_length=1, max_length=8)
+    platforms: list[str] = Field(min_length=1, max_length=16)
     branding: BrandingOptions = Field(default_factory=BrandingOptions)
 
     @model_validator(mode='after')

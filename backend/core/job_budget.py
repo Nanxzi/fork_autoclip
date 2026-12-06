@@ -24,15 +24,15 @@ from backend.core.failure_codes import sentence
 # One read is 600s. 20 minutes covers that read plus its SDK retry, then stops
 # the next manager retry instead of stacking hours of 600s waits.
 CLIP_JOB_BUDGET_SEC = 20 * 60
-# Local models (Ollama / LM Studio) have ~15m p50 on consumer Windows GPUs/CPUs;
+# Local models (Ollama / LM Studio) have ~15-30m p50 on consumer Windows GPUs/CPUs;
 # give them a wider wall-clock cap so healthy local runs are not cut short mid-analysis.
-LOCAL_CLIP_JOB_BUDGET_SEC = 45 * 60
+LOCAL_CLIP_JOB_BUDGET_SEC = 60 * 60
 # Progress-heartbeat keep-alive hard ceilings: healthy multi-chunk runs on long videos (#801)
 # or local consumer GPUs can refresh their idle window as chunks complete, but never run forever.
 CLOUD_MAX_HARD_BUDGET_SEC = 60 * 60
-LOCAL_MAX_HARD_BUDGET_SEC = 120 * 60
+LOCAL_MAX_HARD_BUDGET_SEC = 180 * 60
 CLOUD_HEARTBEAT_WINDOW_SEC = 15 * 60
-LOCAL_HEARTBEAT_WINDOW_SEC = 30 * 60
+LOCAL_HEARTBEAT_WINDOW_SEC = 40 * 60
 
 
 class JobDurationExceeded(Exception):
@@ -52,6 +52,8 @@ class _Budget:
         heartbeat_window: Optional[float] = None,
         extendable: bool = False,
         is_local: bool = False,
+        preferred_models: Optional[dict[tuple[str, str], str]] = None,
+        lock: Optional[threading.Lock] = None,
     ) -> None:
         self.seconds = seconds
         self.started = started
@@ -61,7 +63,8 @@ class _Budget:
         self.is_local = is_local
         self.paused_at: Optional[float] = None
         self.pause_depth = 0
-        self._lock = threading.Lock()
+        self.preferred_models: dict[tuple[str, str], str] = preferred_models if preferred_models is not None else {}
+        self._lock = lock if lock is not None else threading.Lock()
 
     def elapsed(self) -> float:
         end = self.paused_at if self.paused_at is not None else time.monotonic()
@@ -125,10 +128,11 @@ def _is_local_analysis_provider() -> bool:
 
 
 def _scaled_budget_for_duration(base_seconds: float, source_duration_sec: Optional[float], *, is_local: bool) -> float:
-    if source_duration_sec is None or source_duration_sec <= 3600:
+    threshold = 1800.0 if is_local else 3600.0
+    if source_duration_sec is None or source_duration_sec <= threshold:
         return float(base_seconds)
-    extra_half_hours = (float(source_duration_sec) - 3600.0) / 1800.0
-    step = (10 * 60.0) if is_local else (5 * 60.0)
+    extra_half_hours = (float(source_duration_sec) - threshold) / 1800.0
+    step = (15 * 60.0) if is_local else (5 * 60.0)
     ceiling = float(LOCAL_MAX_HARD_BUDGET_SEC if is_local else CLOUD_MAX_HARD_BUDGET_SEC)
     return min(ceiling, float(base_seconds) + extra_half_hours * step)
 
@@ -169,6 +173,27 @@ def adapt_clip_job_for_duration(source_duration_sec: Optional[float]) -> None:
     budget = _current.get()
     if budget is not None and source_duration_sec:
         budget.adapt_for_duration(float(source_duration_sec))
+
+
+def job_preferred_model(purpose: str, provider: str) -> Optional[str]:
+    """Return a healthy same-provider failover model discovered earlier in this active clip job."""
+    budget = _current.get()
+    key = ((purpose or "").strip().lower(), (provider or "").strip().lower())
+    if budget is None or not key[0] or not key[1]:
+        return None
+    with budget._lock:
+        return budget.preferred_models.get(key)
+
+
+def set_job_preferred_model(purpose: str, provider: str, model: str) -> None:
+    """Remember a healthy same-provider failover model for the remainder of this active clip job only."""
+    budget = _current.get()
+    key = ((purpose or "").strip().lower(), (provider or "").strip().lower())
+    chosen = (model or "").strip()
+    if budget is None or not key[0] or not key[1] or not chosen:
+        return
+    with budget._lock:
+        budget.preferred_models[key] = chosen
 
 
 def clip_job_active() -> bool:
@@ -249,7 +274,14 @@ def clip_step_budget(seconds: float, *, reserve_seconds: float = 0) -> Iterator[
     ensure_clip_job_budget()
     parent = _current.get()
     limit = min(float(seconds), max(0, parent.remaining() - reserve_seconds)) if parent is not None else float(seconds)
-    token = _current.set(_Budget(limit, time.monotonic()))
+    token = _current.set(
+        _Budget(
+            limit,
+            time.monotonic(),
+            preferred_models=parent.preferred_models if parent is not None else None,
+            lock=parent._lock if parent is not None else None,
+        )
+    )
     try:
         yield
     finally:

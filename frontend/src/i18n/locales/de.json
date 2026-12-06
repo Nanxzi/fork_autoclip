@@ -481,6 +481,8 @@
   "确认删除": "Löschen bestätigen",
   "确定要删除这个任务吗？删除后无法恢复。": "Diese Aufgabe löschen? Dies kann nicht rückgängig gemacht werden.",
   "任务已删除: {{value1}}": "Aufgabe gelöscht: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Dieses Modell hat kein gültiges strukturiertes JSON zurückgegeben. Wechsle vor dem Erstellen zu einem empfohlenen Modell.",
+  "一键切换为 {{model}} 并重测": "Zu {{model}} wechseln und erneut testen",
   "任务名称": "Aufgabenname",
   "执行中": "Wird ausgeführt",
   "当前步骤": "Aktueller Schritt",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "Aufbereitung unvollständig; Untertitel sind derzeit nicht verfügbar",
   "包装未能完整生成，已使用原字幕": "Aufbereitung unvollständig; es werden die Original-Untertitel verwendet",
   "整条视频顶部显示，第二行为强调色。": "Wird im gesamten Video oben angezeigt; die zweite Zeile nutzt die Akzentfarbe.",
+  "快速保底成片 · 可编辑导出": "Schneller Fallback-Schnitt · bearbeitbar & exportierbar",
   "开头约 3 秒显示。": "Wird am Anfang ca. 3 Sekunden lang angezeigt.",
   "标题第 {{n}} 行": "Titelzeile {{n}}",
   "第一行": "Erste Zeile",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Globales Publishing-Gateway wählen",
   "publish.connectors.upload_post_desc": "Unterstützt Multi-Plattform-Veröffentlichung, Zeitplanung und Multi-Profil-Kontogruppen (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Erstellung stoppen",
-  "已手动停止处理，可随时重试。": "Verarbeitung manuell gestoppt. Du kannst es jederzeit erneut versuchen."
+  "已手动停止处理，可随时重试。": "Verarbeitung manuell gestoppt. Du kannst es jederzeit erneut versuchen.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Fortschritt gespeichert. Guthaben aufladen oder API-Key wechseln und auf Weiter klicken, um ab dem Checkpoint fortzufahren.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "Untertiteltranskription ist vorübergehend nicht verfügbar; automatisch auf visuelle Analyse umgeschaltet, um fortzufahren.",
+  "settings.certified.badge": "Empfohlen · Bewährt",
+  "settings.certified.weak_model_hint": "Dieses Modell neigt bei strukturierter Clip-Analyse eher zu Timeouts oder Formatfehlern. Für höhere Zuverlässigkeit wählen Sie ein als Empfohlen · Bewährt markiertes Modell."
 }

@@ -30,6 +30,22 @@ STUDIO_ERROR_CODES = sentry_codes()
 # Expected failures caused by the environment or by the user's own source (too short,
 # no audio track): never sent to Sentry, still recorded locally with their code.
 UNREPORTED_STUDIO_ERROR_CODES = {"source_blocked", "file_locked", "source_not_found", "source_too_short", "source_no_audio", "service_restarted"}
+# Expected setup/config/user-environment/network Studio failures already recorded in PostHog.
+# Dropped in before_send so they never consume Sentry quota or per-device budgets.
+POSTHOG_ONLY_STUDIO_ERROR_CODES = frozenset({
+    "authentication",
+    "rate_limited",
+    "refused",
+    "llm_not_configured",
+    "llm_auth_invalid",
+    "whisper_not_installed",
+    "whisper_install_failed",
+    "transcription_empty",
+    "subtitle_setup",
+    "timeline_empty",
+    "connection",
+    "source_unsupported",
+})
 # Provider answers PostHog already records. They are not crashes.
 # 500 is not in this set: a local model-download failure is tagged 500 and must still
 # be reported. A provider 500 carries upstream_unavailable and is dropped by that tag.
@@ -100,6 +116,11 @@ def studio_error_code(error: Exception) -> str:
     from backend.core.failure_attribution import ModelResponseInvalid
     if isinstance(error, ModelResponseInvalid):
         return ModelResponseInvalid.error_code  # 200 + content failed validation -> a model code
+    from backend.core.failure_codes import UserFacingError
+    if isinstance(error, UserFacingError):
+        code = getattr(error, "code", None)
+        if isinstance(code, str) and code in STUDIO_ERROR_CODES:
+            return code
     # A blank or unreadable model body (api88 and other gateways) is not a bad
     # user input. "validation" would tell them to change the video.
     if _empty_model_reply(error):
@@ -424,6 +445,54 @@ def _is_harmless_proactor_disconnect(event: dict, hint: Optional[dict]) -> bool:
     return True
 
 
+_SOCKETPAIR_NOISE_TYPES = frozenset({
+    "ConnectionError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "ConnectionRefusedError",
+    "BrokenPipeError",
+})
+
+
+def _is_harmless_windows_socketpair_noise(event: dict, hint: Optional[dict]) -> bool:
+    """Drop stdlib-only socket._fallback_socketpair ConnectionError noise (PYTHON-FASTAPI-97).
+
+    Triggered on Windows asyncio Proactor/loopback teardown when ephemeral 127.0.0.1
+    self-pipe setup is interrupted by OS/AV firewall without touching any backend frame.
+    """
+    exc = None
+    info = (hint or {}).get("exc_info") if hint else None
+    if isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], BaseException):
+        exc = info[1]
+    value = _raised_value(event)
+    type_name = str(value.get("type")) if value else ""
+    if type_name not in _SOCKETPAIR_NOISE_TYPES and not isinstance(exc, ConnectionError):
+        return False
+    has_socketpair_frame = any(
+        frame.get("function") == "_fallback_socketpair"
+        and (
+            str(frame.get("module") or "") == "socket"
+            or str(frame.get("filename") or frame.get("abs_path") or "").replace("\\", "/").endswith("/socket.py")
+            or str(frame.get("filename") or "") == "socket.py"
+        )
+        for frame in _event_frames(event)
+    )
+    if not has_socketpair_frame and exc is not None:
+        tb = exc.__traceback__
+        while tb is not None:
+            code = tb.tb_frame.f_code
+            fname = str(code.co_filename or "").replace("\\", "/")
+            if code.co_name == "_fallback_socketpair" and (fname.endswith("/socket.py") or fname == "socket.py"):
+                has_socketpair_frame = True
+                break
+            tb = tb.tb_next
+    if not has_socketpair_frame:
+        return False
+    if _event_has_backend_frame(event) or (exc is not None and _traceback_has_backend(exc)):
+        return False
+    return True
+
+
 
 def _is_legacy_backend_release(release: object) -> bool:
     """True for autoclip-backend@1.5.6 and earlier. Unparseable releases are kept."""
@@ -451,6 +520,30 @@ def _is_job_duration_exceeded(event: dict, hint: Optional[dict]) -> bool:
     return _exception_type_name(event, hint) == "JobDurationExceeded"
 
 
+def _is_benign_non_crash(event: dict, hint: Optional[dict]) -> bool:
+    """Drop benign user-initiated cancellations and expected reference-URL download rejections."""
+    exc_type = _exception_type_name(event, hint)
+    if exc_type in {"ProjectDeleted", "JobStopped"}:
+        return True
+    if exc_type == "UserFacingError":
+        for frame in _event_frames(event):
+            fn = frame.get("function")
+            mod = str(frame.get("module") or "")
+            fname = str(frame.get("filename") or frame.get("abs_path") or "").replace("\\", "/").rsplit("/", 1)[-1]
+            if fn == "download_reference_url" and (mod.endswith(".cloner") or fname == "cloner.py"):
+                return True
+        info = (hint or {}).get("exc_info") if hint else None
+        exc = info[1] if isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], BaseException) else None
+        tb = exc.__traceback__ if exc is not None else None
+        while tb is not None:
+            code = tb.tb_frame.f_code
+            fname = str(code.co_filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+            if code.co_name == "download_reference_url" and fname == "cloner.py":
+                return True
+            tb = tb.tb_next
+    return False
+
+
 def _is_expected_studio_noise(event: dict, hint: Optional[dict]) -> bool:
     """Drop Vision/provider timeouts and truncations already recorded in PostHog.
 
@@ -475,9 +568,13 @@ def before_send(event: dict, hint: Optional[dict] = None) -> Optional[dict]:
         return None
     if _is_harmless_proactor_disconnect(event, hint):
         return None
+    if _is_harmless_windows_socketpair_noise(event, hint):
+        return None
     if _is_legacy_backend_release(event.get("release")):
         return None
     if _is_job_duration_exceeded(event, hint):
+        return None
+    if _is_benign_non_crash(event, hint):
         return None
     clean = {k: event[k] for k in (
         "event_id", "timestamp", "platform", "level", "release", "environment", "sdk"
@@ -495,6 +592,8 @@ def before_send(event: dict, hint: Optional[dict] = None) -> Optional[dict]:
     if not values:
         return None  # Logging-only payloads can contain video text; do not send them.
     tags_preview = event.get("tags") or {}
+    if tags_preview.get("error_code") in POSTHOG_ONLY_STUDIO_ERROR_CODES:
+        return None
     if tags_preview.get("error_code") in UNREPORTED_STUDIO_ERROR_CODES:
         # 1.5.9 1E: one synthetic crash-recovery event per dead instance is allowed through.
         if not (tags_preview.get("crash_recovery") == "true" and tags_preview.get("restart_reason") == "crash"):
@@ -603,17 +702,32 @@ def _logging_provider_expected(event: dict, hint: Optional[dict]) -> bool:
 
 
 # one machine stuck in a loop must not use up the project quota.
-EVENTS_PER_FINGERPRINT_PER_HOUR = 5
-# Sentry's project inbound filter is 120/day for this backend. Stay under it per device:
-# the first 40 events of a UTC day are sent whole, then 1 in 10 until the hard stop.
-DAILY_HARD_CAP = 120
-DAILY_FULL_FIDELITY = 40
+EVENTS_PER_FINGERPRINT_PER_HOUR = 2
+# Per-device UTC-day budget tuned for Sentry Developer plan (5,000 events/month):
+# first 8 events sent whole, then 1 in 10 until hard stop at 15.
+DAILY_HARD_CAP = 15
+DAILY_FULL_FIDELITY = 8
 DAILY_SAMPLE_EVERY = 10
 _DAILY_FILE = "sentry-daily.json"
 _VOLUME_WINDOW_SECONDS = 3600.0
 _VOLUME_MAX_KEYS = 512
 # Polled by the UI every few seconds; one report per process is enough to locate the fault.
-POLLING_FUNCTIONS = frozenset({"get_processing_status", "get_ai_models"})
+POLLING_FUNCTIONS = frozenset({
+    "get_processing_status",
+    "get_ai_models",
+    "workspace",
+    "get_projects",
+    "import_readiness",
+    "template_clone_readiness",
+    "nle_destinations",
+    "rendered_video",
+    "list_replays",
+})
+_POLLING_QUALIFIED = frozenset({
+    ("backend.api.v1.obs", "status"),
+    ("backend.services.obs.worker", "latest"),
+    ("backend.services.obs.worker", "replays"),
+})
 _volume_lock = threading.Lock()
 _volume_sent: "OrderedDict[tuple, deque]" = OrderedDict()
 _polling_reported: set[str] = set()
@@ -628,8 +742,12 @@ def _exception_frames(event: dict):
 
 def _polling_endpoint(event: dict) -> Optional[str]:
     for _value, frame in _exception_frames(event):
-        if frame.get("function") in POLLING_FUNCTIONS and str(frame.get("module") or "").startswith("backend."):
-            return frame["function"]
+        fn = frame.get("function")
+        mod = str(frame.get("module") or "")
+        if fn in POLLING_FUNCTIONS and mod.startswith("backend."):
+            return fn
+        if (mod, fn) in _POLLING_QUALIFIED:
+            return f"{mod}.{fn}"
     return None
 
 
@@ -908,9 +1026,9 @@ def capture_studio_exception(error: Exception, phase: str, *, analysis_mode=None
     """
     if not _initialized or not crash_reports_enabled():
         return None
-    from backend.core.project_cancellation import ProjectDeleted
-    if isinstance(error, ProjectDeleted):
-        return None  # the user deleted the project mid-run: expected, not a crash (RC156 #12)
+    from backend.core.project_cancellation import JobStopped, ProjectDeleted
+    if isinstance(error, (ProjectDeleted, JobStopped)):
+        return None  # user deleted or stopped the job mid-run: expected, not a crash
     if type(error).__name__ == "JobDurationExceeded":
         return None  # wall-clock cap: PostHog only (quota guard)
     try:

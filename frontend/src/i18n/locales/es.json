@@ -481,6 +481,8 @@
   "确认删除": "Confirmar eliminación",
   "确定要删除这个任务吗？删除后无法恢复。": "¿Eliminar esta tarea? No se puede deshacer.",
   "任务已删除: {{value1}}": "Tarea eliminada: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Este modelo no devolvió JSON estructurado de forma fiable. Cambia a un modelo recomendado antes de generar.",
+  "一键切换为 {{model}} 并重测": "Cambiar a {{model}} y volver a probar",
   "任务名称": "Nombre de tarea",
   "执行中": "Ejecutando",
   "当前步骤": "Paso actual",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "La edición está incompleta; los subtítulos no están disponibles por ahora",
   "包装未能完整生成，已使用原字幕": "La edición no se completó; se usan los subtítulos originales",
   "整条视频顶部显示，第二行为强调色。": "Se muestra arriba durante todo el video; la segunda línea usa el color de acento.",
+  "快速保底成片 · 可编辑导出": "Corte rápido de respaldo · editable y exportable",
   "开头约 3 秒显示。": "Se muestra unos 3 segundos al inicio.",
   "标题第 {{n}} 行": "Línea {{n}} del título",
   "第一行": "Primera línea",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Seleccionar pasarela de publicación global",
   "publish.connectors.upload_post_desc": "Admite publicación multiplataforma inmediata, programación y gestión de múltiples perfiles (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Detener generación",
-  "已手动停止处理，可随时重试。": "Procesamiento detenido manualmente. Puedes reintentar en cualquier momento."
+  "已手动停止处理，可随时重试。": "Procesamiento detenido manualmente. Puedes reintentar en cualquier momento.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Progreso guardado. Recarga o cambia tu clave API y haz clic en Continuar para reanudar desde el punto guardado.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "La transcripción de subtítulos no está disponible temporalmente; se cambió automáticamente al análisis visual para continuar.",
+  "settings.certified.badge": "Recomendado · Probado",
+  "settings.certified.weak_model_hint": "Este modelo tiende más a agotarse o devolver salida inválida en análisis estructurado. Para mayor fiabilidad, elige un modelo marcado como Recomendado · Probado."
 }

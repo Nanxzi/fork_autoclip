@@ -481,6 +481,8 @@
   "确认删除": "Confirmar exclusão",
   "确定要删除这个任务吗？删除后无法恢复。": "Excluir esta tarefa? Não é possível desfazer.",
   "任务已删除: {{value1}}": "Tarefa excluída: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Este modelo não retornou JSON estruturado de forma confiável. Troque para um modelo recomendado antes de gerar.",
+  "一键切换为 {{model}} 并重测": "Trocar para {{model}} e testar novamente",
   "任务名称": "Nome da tarefa",
   "执行中": "Executando",
   "当前步骤": "Etapa atual",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "A edição está incompleta; as legendas estão indisponíveis no momento",
   "包装未能完整生成，已使用原字幕": "A edição ficou incompleta; as legendas originais foram usadas",
   "整条视频顶部显示，第二行为强调色。": "Aparece no topo durante todo o vídeo; a segunda linha usa a cor de destaque.",
+  "快速保底成片 · 可编辑导出": "Corte rápido alternativo · editável e exportável",
   "开头约 3 秒显示。": "Aparece por cerca de 3 segundos no início.",
   "标题第 {{n}} 行": "Linha {{n}} do título",
   "第一行": "Primeira linha",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Selecionar gateway de publicação global",
   "publish.connectors.upload_post_desc": "Suporta publicação multiplataforma imediata, agendamento e gerenciamento de múltiplos perfis (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Parar geração",
-  "已手动停止处理，可随时重试。": "Processamento interrompido manualmente. Você pode tentar novamente quando quiser."
+  "已手动停止处理，可随时重试。": "Processamento interrompido manualmente. Você pode tentar novamente quando quiser.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Progresso salvo. Recarregue ou troque sua chave de API e clique em Continuar para retomar do ponto salvo.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "A transcrição de legendas está temporariamente indisponível; alternamos automaticamente para análise visual para continuar.",
+  "settings.certified.badge": "Recomendado · Comprovado",
+  "settings.certified.weak_model_hint": "Este modelo tem maior chance de expirar ou falhar em análises estruturadas. Para mais estabilidade, prefira um modelo marcado como Recomendado · Comprovado."
 }

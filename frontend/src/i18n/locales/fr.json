@@ -481,6 +481,8 @@
   "确认删除": "Confirmer la suppression",
   "确定要删除这个任务吗？删除后无法恢复。": "Supprimer cette tâche ? Cette action est irréversible.",
   "任务已删除: {{value1}}": "Tâche supprimée : {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Ce modèle n'a pas renvoyé de JSON structuré de manière fiable. Passez à un modèle recommandé avant de générer.",
+  "一键切换为 {{model}} 并重测": "Passer à {{model}} et retester",
   "任务名称": "Nom de la tâche",
   "执行中": "En cours d’exécution",
   "当前步骤": "Étape actuelle",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "L’habillage est incomplet ; les sous-titres sont indisponibles pour le moment",
   "包装未能完整生成，已使用原字幕": "L’habillage est incomplet : les sous-titres d’origine sont utilisés",
   "整条视频顶部显示，第二行为强调色。": "Affiché en haut pendant toute la vidéo ; la seconde ligne prend la couleur d’accent.",
+  "快速保底成片 · 可编辑导出": "Montage rapide de secours · modifiable et exportable",
   "开头约 3 秒显示。": "Affiché environ 3 secondes au début.",
   "标题第 {{n}} 行": "Ligne {{n}} du titre",
   "第一行": "Première ligne",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Choisir la passerelle de publication mondiale",
   "publish.connectors.upload_post_desc": "Prend en charge la publication multiplateforme immédiate, la planification et la gestion multi-profils (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Arrêter la génération",
-  "已手动停止处理，可随时重试。": "Traitement arrêté manuellement. Vous pouvez réessayer à tout moment."
+  "已手动停止处理，可随时重试。": "Traitement arrêté manuellement. Vous pouvez réessayer à tout moment.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Progression sauvegardée. Rechargez ou changez votre clé API, puis cliquez sur Continuer pour reprendre au point de sauvegarde.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "La transcription des sous-titres est temporairement indisponible ; passage automatique à l'analyse visuelle pour continuer.",
+  "settings.certified.badge": "Recommandé · Fiable",
+  "settings.certified.weak_model_hint": "Ce modèle est plus sujet aux délais dépassés ou aux sorties invalides en découpage structuré. Pour plus de fiabilité, choisissez un modèle marqué Recommandé · Fiable."
 }

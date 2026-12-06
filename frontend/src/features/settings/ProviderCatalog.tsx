@@ -9,6 +9,7 @@ import {
 } from './providerCatalogView'
 import { providerIcon } from './providerIcons'
 import ProviderQualityMarks from './providerQualityMarks'
+import { certifiedBadgeText, isCertifiedProvider } from './certifiedPresets'
 import { promotionAllowsUpsell, promotionBadge, promotionRecommends, promotionRegisterUrl } from './sponsorPromoState'
 
 const FILTER_KEY: Record<CapabilityFilter, string> = {
@@ -116,14 +117,25 @@ function ProviderCard({
           {t(displayNameOf(preset))}
           {connectKind(preset) === 'oauth_subscription' && <span className="ac-badge">Beta</span>}
           {customBadge !== undefined
-            ? (customBadge ? <span className="ac-badge">{customBadge}</span> : null)
+            ? (
+              <>
+                {customBadge ? <span className="ac-badge">{customBadge}</span> : null}
+                {preset.sponsor && !preset.dynamic && (recommended || upsell) && (
+                  <span className="ac-badge" data-promo="sponsor">{t('settings.providers.badge.sponsor')}</span>
+                )}
+              </>
+            )
             : (
               <>
                 {(preset.sponsor || recommended) && recommended && <span className="ac-badge">{t('推荐')}</span>}
-                {preset.sponsor && !recommended && upsell && (
-                  preset.dynamic
-                    ? (preset.sponsor.offer ? <span className="ac-badge">{preset.sponsor.offer}</span> : null)
-                    : <span className="ac-badge">{t('settings.providers.badge.sponsor')}</span>
+                {preset.sponsor && !preset.dynamic && (recommended || upsell) && (
+                  <span className="ac-badge" data-promo="sponsor">{t('settings.providers.badge.sponsor')}</span>
+                )}
+                {preset.sponsor && !recommended && upsell && preset.dynamic && preset.sponsor.offer && (
+                  <span className="ac-badge">{preset.sponsor.offer}</span>
+                )}
+                {isCertifiedProvider(preset.id) && !recommended && (
+                  <span className="ac-badge" data-certified-preset="1">{certifiedBadgeText()}</span>
                 )}
               </>
             )}

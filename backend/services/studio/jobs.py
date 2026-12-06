@@ -1,5 +1,7 @@
+import html
 import json
 import logging
+import re
 import shutil
 from time import monotonic, sleep
 from backend.core.failure_codes import UserFacingError, sentence, user_visible_error
@@ -8,7 +10,7 @@ from copy import deepcopy
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from backend.core import llm_usage
+from backend.core import llm_usage, project_cancellation
 from backend.services.studio import attempts, audio, intelligence, store
 from backend.services.studio.features import flag_enabled, resolve_features
 from backend.services.studio.models import Draft, Preferences, Scene
@@ -236,7 +238,7 @@ def _tracked(stage):
         @wraps(fn)
         def run(project_id, *args, **kwargs):
             identity = kwargs.pop('_io_receipt', None)
-            from backend.core.project_cancellation import ProjectDeleted, bind, is_stopped
+            from backend.core.project_cancellation import JobStopped, ProjectDeleted, bind, is_stopped
             if project_id in _cancelled_projects or is_stopped(project_id):
                 if stage == 'render':
                     admitted_job_id = (
@@ -250,8 +252,10 @@ def _tracked(stage):
                     if _is_stale_or_cancelled_production_task(project_id, identity, fn.__name__, args):
                         return None
             from backend.core import llm_telemetry
+            from backend.core.desktop_env_guard import keep_awake
             from backend.core.job_budget import bound_clip_job
             budget = bound_clip_job() if stage in _BUDGETED_STAGES else nullcontext()
+            wake_guard = keep_awake() if stage in _BUDGETED_STAGES or stage in ('download', 'render', 'subtitle') else nullcontext()
             # Map tracked studio stages onto heartbeat buckets (1.5.9 A1-C).
             hb_stage = {
                 'screening': 'screening', 'download': 'download', 'subtitle': 'subtitle',
@@ -264,13 +268,13 @@ def _tracked(stage):
             except Exception:  # noqa: BLE001
                 pass
             try:
-                with budget, bind(project_id), store.worker_read_scope(project_id, identity), llm_usage.tracking(project_id), llm_usage.stage(stage), llm_telemetry.track_run():
+                with budget, wake_guard, bind(project_id), store.worker_read_scope(project_id, identity), llm_usage.tracking(project_id), llm_usage.stage(stage), llm_telemetry.track_run():
                     if identity and identity[0] == 'analysis':
                         _freeze_phase_identity(project_id)
                     try:
                         return fn(project_id, *args, **kwargs)
-                    except ProjectDeleted:
-                        return None  # deleted: the binder removes leftover files; nothing to record
+                    except (ProjectDeleted, JobStopped):
+                        return None  # deleted or user-stopped: nothing further to record
                     except PermissionError as error:
                         if store.read_error_needs_report(error):
                             phase = {'visual_analysis': 'analysis', 'ai_cover': 'production'}.get(stage, stage)
@@ -284,6 +288,60 @@ def _tracked(stage):
                     pass
         return run
     return wrap
+
+
+def _build_plain_fallback_draft(draft: Draft) -> Draft:
+    """Strip optional overlays/templates/packaging/subtitles for one clean last-resort clip render."""
+    return draft.model_copy(update={
+        'title_style': 'plain',
+        'title_template_version': 1,
+        'title_motion': False,
+        'subtitles': False,
+        'html_template': None,
+        'creator_pack': None,
+        'packaging': None,
+        'caption_mask': None,
+        'audio_tracks': None,
+    })
+
+
+def _has_render_complexity(draft: Draft, render_kwargs: dict) -> bool:
+    if not isinstance(draft, Draft):
+        return False
+    return bool(
+        render_kwargs.get('html_template')
+        or render_kwargs.get('brand_outro')
+        or draft.html_template
+        or draft.packaging is not None
+        or draft.creator_pack is not None
+        or draft.caption_mask is not None
+        or draft.audio_tracks
+        or draft.subtitles
+        or draft.title_style != 'plain'
+        or draft.title_template_version != 1
+    )
+
+
+def _is_plain_fallback_eligible(error: BaseException, draft: Draft, render_kwargs: dict) -> bool:
+    """Allow one degraded plain render retry when a complex clip fails for non-cancellation/non-disk reasons."""
+    from backend.core import project_cancellation
+    from backend.core.job_budget import JobDurationExceeded, budget_expired
+    if isinstance(
+        error,
+        (
+            project_cancellation.JobStopped,
+            project_cancellation.ProjectDeleted,
+            project_cancellation.ServiceRestarted,
+            JobDurationExceeded,
+            FileNotFoundError,
+        ),
+    ):
+        return False
+    if budget_expired():
+        return False
+    if studio_error_code(error) in {'disk', 'cancelled', 'missing_resource', 'server_restarted'}:
+        return False
+    return _has_render_complexity(draft, render_kwargs)
 
 
 def _is_transient_render_error(error: BaseException) -> bool:
@@ -407,16 +465,54 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
                     **render_kwargs,
                 )
             except Exception as first_error:
-                if not _is_transient_render_error(first_error):
+                if _is_transient_render_error(first_error):
+                    logger.warning('Studio render transient failure (%s); retrying once', type(first_error).__name__)
+                    import time
+                    time.sleep(0.5)
+                    project_cancellation.checkpoint(project_id)
+                    try:
+                        result = render_draft(
+                            project_id, source(project_id), draft, job_id, report_progress,
+                            **render_kwargs,
+                        )
+                    except Exception as second_error:
+                        if not _is_plain_fallback_eligible(second_error, draft, render_kwargs):
+                            raise
+                        logger.warning(
+                            'Studio render still failed after transient retry (%s); retrying plain safe clip',
+                            type(second_error).__name__,
+                        )
+                        project_cancellation.checkpoint(project_id)
+                        plain_draft = _build_plain_fallback_draft(draft)
+                        result = render_draft(
+                            project_id, source(project_id), plain_draft, job_id, report_progress,
+                            brand_outro=False,
+                        )
+                        if isinstance(result, dict):
+                            warnings = list(result.get('warnings') or [])
+                            note = '部分特效或包装渲染失败，已自动降级为纯净成片导出'
+                            if note not in warnings:
+                                warnings.append(note)
+                            result = {**result, 'warnings': warnings, 'degraded_plain_render': True}
+                elif _is_plain_fallback_eligible(first_error, draft, render_kwargs):
+                    logger.warning(
+                        'Studio clip render failed (%s); retrying once with plain safe clip fallback',
+                        type(first_error).__name__,
+                    )
+                    project_cancellation.checkpoint(project_id)
+                    plain_draft = _build_plain_fallback_draft(draft)
+                    result = render_draft(
+                        project_id, source(project_id), plain_draft, job_id, report_progress,
+                        brand_outro=False,
+                    )
+                    if isinstance(result, dict):
+                        warnings = list(result.get('warnings') or [])
+                        note = '部分特效或包装渲染失败，已自动降级为纯净成片导出'
+                        if note not in warnings:
+                            warnings.append(note)
+                        result = {**result, 'warnings': warnings, 'degraded_plain_render': True}
+                else:
                     raise
-                logger.warning('Studio render transient failure (%s); retrying once', type(first_error).__name__)
-                import time
-                time.sleep(0.5)
-                project_cancellation.checkpoint(project_id)
-                result = render_draft(
-                    project_id, source(project_id), draft, job_id, report_progress,
-                    **render_kwargs,
-                )
         elapsed = round((monotonic() - started) * 1000)
         if isinstance(result, dict) and result.get('template_render'):
             from backend.services.studio.template_telemetry import host_facts, render_event
@@ -651,6 +747,114 @@ def _platform_subtitle_code(info):
     )
 
 
+def _platform_auto_subtitle_code(info):
+    """Language-matched automatic caption track from yt-dlp info (2-10 fallback when manual subtitles are absent)."""
+    language = str((info or {}).get('language') or '').strip().lower()
+    auto = {
+        c: tracks
+        for c, tracks in ((info or {}).get('automatic_captions') or {}).items()
+        if str(c).lower() not in _NON_SPEECH_SUBTITLE_KEYS
+    }
+    if not auto:
+        return None
+    if language:
+        lang_base = language.split('-')[0]
+        for pred in (
+            lambda c: c.lower() == language,
+            lambda c: c.lower() == f'{language}-orig',
+            lambda c: c.lower().split('-')[0] == language,
+            lambda c: bool(lang_base) and c.lower() == f'{lang_base}-orig',
+            lambda c: bool(lang_base) and c.lower().split('-')[0] == lang_base,
+        ):
+            match = next((c for c in auto if pred(c)), None)
+            if match:
+                return match
+        return None
+    # When yt-dlp omits top-level `language`, only accept an explicit spoken-language `*-orig` track.
+    return next((c for c in auto if c.lower().endswith('-orig')), None)
+
+
+_SRT_TIMING_RE = re.compile(
+    r'^\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})'
+)
+_INLINE_CAPTION_TAG_RE = re.compile(r'<[^>]+>|\{\\[^}]+\}')
+
+
+def _srt_ts_to_seconds(ts: str) -> float:
+    norm = ts.replace(',', '.')
+    h, m, s = norm.split(':')
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def _clean_auto_caption_srt(raw_text: str) -> str:
+    """Normalize and deduplicate rolling platform automatic captions into clean SRT cues."""
+    text = (raw_text or '').lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    blocks = re.split(r'\n{2,}', text.strip())
+    kept: list[list[str]] = []  # [start, end, text, last_line]
+
+    for block in blocks:
+        lines = [line.strip() for line in block.split('\n') if line.strip()]
+        if not lines:
+            continue
+        timing_idx = next((i for i, line in enumerate(lines) if _SRT_TIMING_RE.match(line)), None)
+        if timing_idx is None:
+            continue
+        match = _SRT_TIMING_RE.match(lines[timing_idx])
+        if not match:
+            continue
+        start = match.group(1).replace('.', ',')
+        end = match.group(2).replace('.', ',')
+        body_lines: list[str] = []
+        for raw_line in lines[timing_idx + 1:]:
+            cleaned = _INLINE_CAPTION_TAG_RE.sub('', html.unescape(raw_line))
+            cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+            if cleaned and (not body_lines or cleaned.lower() != body_lines[-1].lower()):
+                body_lines.append(cleaned)
+        if not body_lines:
+            continue
+
+        if kept:
+            prev_text = kept[-1][2]
+            prev_last = kept[-1][3]
+            # Strip rolling overlap lines carried over from the previous cue.
+            while len(body_lines) > 1 and body_lines[0].lower() in (prev_text.lower(), prev_last.lower()):
+                body_lines.pop(0)
+
+        joined = ' '.join(body_lines).strip()
+        if not joined:
+            continue
+
+        if kept:
+            prev_text = kept[-1][2]
+            prev_lower = prev_text.lower()
+            joined_lower = joined.lower()
+            if joined_lower == prev_lower:
+                kept[-1][1] = end
+                continue
+            # Drop ultra-short rolling transition frames whose text is already covered by the previous cue.
+            dur = _srt_ts_to_seconds(end) - _srt_ts_to_seconds(start)
+            if dur <= 0.08 and joined_lower in prev_lower:
+                continue
+            # Single-line cumulative growth: keep only the newly appended suffix.
+            if joined_lower.startswith(prev_lower) and len(joined) > len(prev_text):
+                suffix = joined[len(prev_text):].lstrip(' ,;:-')
+                if suffix:
+                    joined = suffix
+                    body_lines = [suffix]
+                else:
+                    kept[-1][1] = end
+                    continue
+
+        kept.append([start, end, joined, body_lines[-1]])
+
+    if not kept:
+        return ''
+    out = []
+    for idx, (start, end, cue_text, _last_line) in enumerate(kept, 1):
+        out.append(f'{idx}\n{start} --> {end}\n{cue_text}\n')
+    return '\n'.join(out) + '\n'
+
+
 def _info_has_audio(info) -> bool | None:
     """True/False when formats declare audio; None when unknown (treat as present)."""
     formats = (info or {}).get('formats') or []
@@ -710,6 +914,7 @@ def inspect_url(url, browser=None):
         options['cookiesfrombrowser'] = (browser,)
     info = extract_info_with_recovery(url, options)
     code = _platform_subtitle_code(info)
+    auto_code = None if code else _platform_auto_subtitle_code(info)
     duration = info.get('duration')
     try:
         duration = float(duration) if duration is not None else None
@@ -719,6 +924,7 @@ def inspect_url(url, browser=None):
         'title': str(info.get('title') or '')[:200],
         'duration': duration,
         'has_manual_subtitle': bool(code),
+        'has_auto_subtitle': bool(auto_code),
         'language': str(info.get('language') or '')[:32] or None,
         'max_height': _info_max_height(info) or None,
         'thumbnail': _info_thumbnail(info) or None,
@@ -728,9 +934,11 @@ def inspect_url(url, browser=None):
 
 
 def download(project_id, url, browser, import_options=None):
+    from backend.core.desktop_env_guard import check_heavy_job_disk_space
     from backend.utils.ffmpeg_utils import get_ffmpeg_path, ytdlp_js_runtimes
     folder = store.directory(project_id) / 'raw'
     folder.mkdir(exist_ok=True)
+    check_heavy_job_disk_space((folder,))
     progress = download_progress_hook(project_id)
     options = {'format': 'bestvideo[height<=1080]+bestaudio/best[height<=1080]', 'outtmpl': str(folder / 'input.%(ext)s'), 'merge_output_format': 'mp4', 'noplaylist': True, 'quiet': True, 'ffmpeg_location': get_ffmpeg_path(), 'socket_timeout': 30, 'retries': 2, 'progress_hooks': [progress], 'postprocessor_hooks': [progress], **ytdlp_js_runtimes()}
     if browser:
@@ -749,8 +957,9 @@ def download(project_id, url, browser, import_options=None):
     height = _ensure_source_resolution(url, options, info, folder)
     if height:
         meta['source_height'] = height
-    if _fetch_platform_subtitles(url, options, info, folder):
-        meta['subtitle_source'] = 'platform'
+    sub_kind = _fetch_platform_subtitles(url, options, info, folder)
+    if sub_kind:
+        meta['subtitle_source'] = 'platform_auto' if sub_kind == 'auto' else 'platform'
     store.change(project_id, lambda data: data.update(source_meta=meta))
     from backend.core.database import SessionLocal
     from backend.models.project import Project
@@ -833,43 +1042,74 @@ MIN_PLATFORM_CUES = 20
 
 
 def _fetch_platform_subtitles(url, options, info, folder):
-    """Use the creator's own subtitles in the video's language instead of speech recognition.
+    """Fetch platform subtitles in the video's language instead of local speech recognition.
 
-    Uploaded subtitles are punctuated and human-checked, and skip ~9 minutes of local Whisper per
-    two hours of audio. Automatic captions are not used: they have no punctuation and repeat
-    rolling lines, which breaks sentence-based cut points. Any problem keeps speech recognition.
+    Prefers creator-uploaded manual subtitles first. When manual subtitles are unavailable or too
+    short, falls back to matching-language platform automatic captions (2-10) after cleaning and
+    deduplicating rolling lines. Returns 'manual', 'auto', or False. Any problem keeps ASR.
     """
-    code = _platform_subtitle_code(info)
     target = folder / 'input.srt'
-    if not code or target.exists():
+    if target.exists():
         return False
-    try:
-        from backend.utils.download_recovery import download_with_recovery
-        download_with_recovery(url, {
-            **{key: value for key, value in options.items() if key not in ('format', 'merge_output_format', 'progress_hooks')},
-            'skip_download': True, 'writesubtitles': True, 'subtitleslangs': [code], 'subtitlesformat': 'srt/best',
-            'postprocessors': [{'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'}], 'outtmpl': str(folder / 'platform.%(ext)s'),
-        })
-        fetched = folder / f'platform.{code}.srt'
-        if not fetched.exists() or fetched.read_text(encoding='utf-8', errors='ignore').count('-->') < MIN_PLATFORM_CUES:
-            return False
-        fetched.replace(target)
+
+    def _record_origin(origin: str) -> None:
         # P1 #6: platform captions must survive 「从头重做」.
         try:
             from backend.services.studio import pipeline_resume
             video = next((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {
                 '.mp4', '.mkv', '.webm', '.mov', '.m4v',
             } and p.name.startswith('input')), None)
-            pipeline_resume.record_srt_origin(folder.parent / 'metadata', 'platform', video=video)
+            pipeline_resume.record_srt_origin(folder.parent / 'metadata', origin, video=video)
         except Exception:  # noqa: BLE001
             logger.debug('record platform srt_origin skipped', exc_info=True)
-        return True
-    except Exception as error:  # noqa: BLE001 - speech recognition still works
-        logger.warning('Platform subtitles unavailable: %s', type(error).__name__)
-        return False
-    finally:
-        for leftover in folder.glob('platform.*'):
-            leftover.unlink(missing_ok=True)
+
+    base_opts = {key: value for key, value in options.items() if key not in ('format', 'merge_output_format', 'progress_hooks')}
+
+    def _try_fetch(code: str, *, auto: bool) -> bool:
+        prefix = 'platform_auto' if auto else 'platform'
+        try:
+            from backend.utils.download_recovery import download_with_recovery
+            download_with_recovery(url, {
+                **base_opts,
+                'skip_download': True,
+                'writesubtitles': not auto,
+                'writeautomaticsub': auto,
+                'subtitleslangs': [code],
+                'subtitlesformat': 'srt/best',
+                'postprocessors': [{'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'}],
+                'outtmpl': str(folder / f'{prefix}.%(ext)s'),
+            })
+            fetched = folder / f'{prefix}.{code}.srt'
+            if not fetched.exists():
+                return False
+            raw = fetched.read_text(encoding='utf-8', errors='ignore')
+            if auto:
+                cleaned = _clean_auto_caption_srt(raw)
+                if cleaned.count('-->') < MIN_PLATFORM_CUES:
+                    return False
+                target.write_text(cleaned, encoding='utf-8')
+                fetched.unlink(missing_ok=True)
+                _record_origin('platform_auto')
+                return True
+            if raw.count('-->') < MIN_PLATFORM_CUES:
+                return False
+            fetched.replace(target)
+            _record_origin('platform')
+            return True
+        except Exception as error:  # noqa: BLE001 - speech recognition still works
+            logger.warning('Platform %s subtitles unavailable: %s', 'auto' if auto else 'manual', type(error).__name__)
+            return False
+        finally:
+            for leftover in folder.glob(f'{prefix}.*'):
+                leftover.unlink(missing_ok=True)
+
+    manual_code = _platform_subtitle_code(info)
+    if manual_code and _try_fetch(manual_code, auto=False):
+        return 'manual'
+    auto_code = _platform_auto_subtitle_code(info)
+    if auto_code and _try_fetch(auto_code, auto=True):
+        return 'auto'
+    return False
 
 
 def ensure_project_thumbnail(project_id):
@@ -973,7 +1213,7 @@ def run_content(project_id, video, platform_min_sec=None, platform_min_label='',
     except Exception:  # noqa: BLE001 - telemetry must not fail the pipeline
         pass
     if not clips:
-        raise UserFacingError('没有提取到可用内容片段，请检查语音/字幕，或修改方案为精彩高光')
+        raise UserFacingError('没有提取到可用内容片段，请检查语音/字幕，或修改方案为精彩高光', code='timeline_empty')
 
     return clips
 
@@ -1115,6 +1355,46 @@ def _distinct_ranges(picked, bounds):
     return [(picked[i][0], *kept[i]) for i in sorted(kept)]
 
 
+_SUBTITLE_VISUAL_FALLBACK_CODES = frozenset({
+    'transcription_empty',
+    'subtitle_setup',
+    'whisper_not_installed',
+    'whisper_install_failed',
+    'whisper_model_missing',
+    'whisper_model_failed',
+})
+_SUBTITLE_STAGE_TRANSIENT_CODES = frozenset({'provider_error', 'timeout', 'connection', 'rate_limited'})
+SUBTITLE_VISUAL_FALLBACK_MESSAGE = '字幕识别暂不可用，已自动切换为画面分析继续制作。'
+
+
+def _can_fallback_subtitle_to_visual(error: BaseException, plan: dict, video: Path, *, allow_content_goal: bool = False) -> bool:
+    """True when a subtitle/ASR failure can cleanly route to multimodal visual analysis instead of failing."""
+    from backend.services.studio.planning import VISUAL_MAX_SOURCE_SEC
+    code = getattr(error, 'code', None)
+    stage = str(getattr(error, 'stage', '') or '').upper()
+    eligible_code = (
+        code in _SUBTITLE_VISUAL_FALLBACK_CODES
+        or (stage == 'SUBTITLE' and code in _SUBTITLE_STAGE_TRANSIENT_CODES)
+    )
+    if not eligible_code:
+        return False
+    analysis_mode = (plan.get('analysis_preferences') or {}).get('analysis_mode') or 'auto'
+    if analysis_mode == 'subtitle':
+        return False
+    requested_goal = (plan.get('overrides') or {}).get('goal') or 'auto'
+    if not allow_content_goal and requested_goal == 'content' and code == 'transcription_empty':
+        return False
+    source_duration = float(intelligence._probe(video).get('duration') or 0)
+    if not (0 < source_duration <= VISUAL_MAX_SOURCE_SEC):
+        return False
+    if not intelligence.source_frame_analysis_allowed():
+        return False
+    try:
+        return bool(intelligence.ready())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _drafts_from_content_clips(
     project_id,
     clips,
@@ -1179,8 +1459,14 @@ def _drafts_from_content_clips(
                 intelligence.validate_scenes([scene], source_duration)
         except (KeyError, TypeError, ValueError):
             continue
+        fallback_origin = (
+            'local_quick_cut'
+            if clip.get('fallback_origin') == 'local_quick_cut' or clip.get('score_source') == 'local_fallback'
+            else None
+        )
         row = Draft(
             id=uuid.uuid4().hex, title=scene.label, scenes=[scene], origin=origin,
+            fallback_origin=fallback_origin,
             language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit',
             subtitles=True,
         ).model_dump()
@@ -1188,6 +1474,57 @@ def _drafts_from_content_clips(
             row[SCORE_KEY] = _score(clip)
         drafts.append(row)
     return drafts
+
+
+def _can_fallback_visual_to_subtitle(error, video, plan) -> bool:
+    """True when a production visual failure can safely degrade to the subtitle analysis route.
+
+    Never masks cancellation, job budget exhaustion, auth/quota/bad-endpoint errors, or silent
+    videos lacking an SRT. Also requires either an existing input.srt or ready transcription.
+    """
+    from backend.core.failure_attribution import ModelResponseInvalid
+    from backend.core.job_budget import JobDurationExceeded
+    from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted
+    from backend.core.upstream_errors import UpstreamErrorType, classify_exception
+    from backend.services.studio import readiness
+
+    if isinstance(error, (JobStopped, ProjectDeleted, ServiceRestarted, JobDurationExceeded)):
+        return False
+    # Only degrade on visual model / frame / response failures — keep bare ValueError("没有找到可用镜头")
+    # so silent-source / explicit-visual diagnostics stay intact.
+    if not isinstance(error, (VisionRequestError, ModelResponseInvalid, intelligence.FrameExtractError, TimeoutError)):
+        return False
+    direct_code = str(getattr(error, 'code', None) or getattr(error, 'error_code', None) or '').strip().lower()
+    code = (studio_error_code(error) or '').strip().lower()
+    non_fallback_codes = {
+        'authentication', 'invalid_key', 'forbidden', 'insufficient_quota',
+        'bad_endpoint', 'cancelled', 'service_restarted',
+    }
+    if code in non_fallback_codes or direct_code in non_fallback_codes:
+        return False
+    classified = classify_exception(error)
+    if classified.error_type in {
+        UpstreamErrorType.INVALID_KEY,
+        UpstreamErrorType.PERMISSION_DENIED,
+        UpstreamErrorType.INSUFFICIENT_QUOTA,
+        UpstreamErrorType.BAD_ENDPOINT,
+    }:
+        return False
+
+    has_srt = (Path(video).parent / 'input.srt').is_file()
+    if has_srt:
+        return True
+    try:
+        probed = intelligence._probe(video) or {}
+    except Exception:  # noqa: BLE001
+        probed = {}
+    if not probed.get('audio'):
+        return False
+    try:
+        asr = readiness.transcription_check() or {}
+        return bool(asr.get('ok'))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _content_drafts(project_id, plan, video, platforms=()):
@@ -1247,38 +1584,24 @@ def _content_drafts(project_id, plan, video, platforms=()):
                                          selection_log=selection)
                 return (drafts, [], {'selection': selection}) if selection else drafts
             except PipelineFailure as error:
-                source_duration = float(intelligence._probe(video).get('duration') or 0)
-                analysis_mode = (plan.get('analysis_preferences') or {}).get('analysis_mode') or 'auto'
-                requested_goal = (plan.get('overrides') or {}).get('goal') or 'auto'
-                can_visual_fallback = (
-                    error.code == 'transcription_empty'
-                    and analysis_mode != 'subtitle'
-                    and requested_goal != 'content'
-                    and 0 < source_duration <= VISUAL_MAX_SOURCE_SEC
-                    and intelligence.source_frame_analysis_allowed()
-                )
-                if not can_visual_fallback:
+                if not _can_fallback_subtitle_to_visual(error, plan, video):
                     raise
-                logger.info('Gameplay commentary transcription empty on %s; falling back to visual highlight analysis', project_id)
+                logger.info(
+                    'Gameplay commentary subtitle failure (%s) on %s; falling back to visual highlight analysis',
+                    error.code, project_id,
+                )
                 route = 'visual'
                 prefs = prefs.model_copy(update={'goal': 'highlight'})
         if route == 'subtitle' or prefs.goal == 'content':
           try:
             clips = run_content(project_id, video, min_sec, label) if min_sec else run_content(project_id, video)
           except ContentPipelineFailure as error:
-            source_duration = float(intelligence._probe(video).get('duration') or 0)
-            analysis_mode = (plan.get('analysis_preferences') or {}).get('analysis_mode') or 'auto'
-            requested_goal = (plan.get('overrides') or {}).get('goal') or 'auto'
-            can_visual_fallback = (
-                error.code == 'transcription_empty'
-                and analysis_mode != 'subtitle'
-                and requested_goal != 'content'
-                and 0 < source_duration <= VISUAL_MAX_SOURCE_SEC
-                and intelligence.source_frame_analysis_allowed()
-            )
-            if not can_visual_fallback:
+            if not _can_fallback_subtitle_to_visual(error, plan, video):
                 raise
-            logger.info('Transcription empty on %s; falling back to visual highlight analysis', project_id)
+            logger.info(
+                'Subtitle route failure (%s) on %s; falling back to visual highlight analysis',
+                error.code, project_id,
+            )
             route = 'visual'
             prefs = prefs.model_copy(update={'goal': 'highlight'})
           else:
@@ -1293,12 +1616,12 @@ def _content_drafts(project_id, plan, video, platforms=()):
                 include_score=True,
             )
             if not drafts:
-                raise UserFacingError('没有提取到可渲染的内容片段，请检查字幕或重新导入')
+                raise UserFacingError('没有提取到可渲染的内容片段，请检查字幕或重新导入', code='timeline_empty')
             return drafts
     if route != 'visual':
-        raise UserFacingError('没有可用的自动分析路径，请检查模型设置后重试')
+        raise UserFacingError('没有可用的自动分析路径，请检查模型设置后重试', code='llm_not_configured')
     if not intelligence.ready():
-        raise UserFacingError('请先在设置中配置视觉理解模型')
+        raise UserFacingError('请先在设置中配置视觉理解模型', code='llm_not_configured')
     try:
         window = (plan.get('overrides') or {}).get('source_window')
         analyze_kwargs = {'window': window} if isinstance(window, dict) and window.get('end') is not None else {}
@@ -1331,15 +1654,38 @@ def _content_drafts(project_id, plan, video, platforms=()):
                     if scenes:
                         filtered.append({**draft, 'scenes': scenes})
                 drafts = filtered
-    except ValueError as error:
-        # A silent source that the visual route could not cut (RC156 Win QA #19): explain the missing
-        # sound and point to an SRT instead of a bare 「没有找到可用镜头」. Model/network errors
-        # (VisionRequestError) keep their own message.
-        from backend.pipeline import media_precheck
-        silent = media_precheck.silent_visual_failure(video, srt_available=(Path(video).parent / 'input.srt').is_file())
-        if silent is None:
-            raise
-        raise silent from error
+    except Exception as error:
+        if _can_fallback_visual_to_subtitle(error, video, plan):
+            logger.warning(
+                'Visual analysis failed on %s (%s); automatically falling back to subtitle route',
+                project_id,
+                type(error).__name__,
+            )
+            from backend.services.platform_strategy import long_form_minimum
+            min_sec, label = long_form_minimum(platforms)
+            clips = run_content(project_id, video, min_sec, label) if min_sec else run_content(project_id, video)
+            source_duration = float(intelligence._probe(video).get('duration') or 0)
+            fallback_drafts = _drafts_from_content_clips(
+                project_id,
+                clips,
+                prefs,
+                source_duration,
+                window=(plan.get('overrides') or {}).get('source_window'),
+                origin='auto-content',
+                include_score=True,
+            )
+            if fallback_drafts:
+                plan['degrade_reason'] = 'visual_production_subtitle_fallback'
+                return fallback_drafts
+        if isinstance(error, ValueError):
+            # A silent source that the visual route could not cut (RC156 Win QA #19): explain the missing
+            # sound and point to an SRT instead of a bare 「没有找到可用镜头」. Model/network errors
+            # (VisionRequestError) keep their own message.
+            from backend.pipeline import media_precheck
+            silent = media_precheck.silent_visual_failure(video, srt_available=(Path(video).parent / 'input.srt').is_file())
+            if silent is not None:
+                raise silent from error
+        raise
     return drafts, [event.model_dump() for event in events], coverage
 
 
@@ -1553,6 +1899,8 @@ def _apply_framing(project_id, value, strategy_id, video, burned, cache, portrai
     if key not in cache:
         try:
             cache[key] = _speaker_framing(value, video, window=window, scans=cache.setdefault('scans', {}), cues=cache['cues'])
+        except (project_cancellation.JobStopped, project_cancellation.ProjectDeleted, project_cancellation.ServiceRestarted):
+            raise
         except Exception as error:  # noqa: BLE001 - fall back to the full frame rather than fail output
             logger.warning('Speaker framing failed: %s', type(error).__name__)
             capture_studio_exception(error, 'auto_frame')
@@ -2024,11 +2372,44 @@ def _still_this_run(data, attempt_id, run_id) -> bool:
     return True
 
 
+def _build_budget_rescue_outputs(project_id, plan, video, generation, platforms, branding):
+    """Build zero-LLM renderable drafts/variants from saved checkpoint or local fallback on job_budget."""
+    from backend.services.platform_strategy import platform_strategy
+    from backend.services.studio import production_checkpoint
+
+    base_drafts, events, coverage, rescue_source = production_checkpoint.build_budget_rescue_drafts(
+        project_id, video, plan
+    )
+    if not base_drafts:
+        return [], [], [], None, None
+    target_platforms = list(platforms or ['douyin'])
+    derived_drafts = []
+    variants = []
+    limit = _render_limit(generation.get('features'))
+    for idx, raw_base in enumerate(base_drafts):
+        base = {key: item for key, item in raw_base.items() if key not in (SCORE_KEY, LONG_ONLY_KEY)}
+        for strategy_id in target_platforms:
+            strategy = platform_strategy(strategy_id)
+            value, trimmed = _fit_platform_limit(project_id, {**base, 'id': uuid.uuid4().hex, 'revision': 1}, strategy)
+            draft = _apply_strategy(
+                value, strategy_id, burned_subtitles=False, layout=None,
+                output_captions=_snapshotted_captions(generation),
+            )
+            derived_drafts.append(draft.model_dump())
+            variants.append({
+                'id': uuid.uuid4().hex, 'draft_id': draft.id, 'draft_revision': draft.revision,
+                'strategy_id': strategy_id, 'strategy_version': 1, 'branding': branding,
+                'status': 'queued' if idx < limit else 'on_demand', 'created_at': store.now(),
+                **({'trimmed_to_sec': trimmed} if trimmed else {}),
+            })
+    return derived_drafts, variants, events, coverage, rescue_source
+
+
 @_tracked('production')
 def _auto_generate(project_id, plan):
     """Produce and render platform variants after the cheap screening pass."""
     from backend.core import project_cancellation
-    from backend.core.job_budget import suspend_clip_job_budget
+    from backend.core.job_budget import JobDurationExceeded, suspend_clip_job_budget
     started = monotonic()
     state = store.read(project_id)
     generation = state.get('generation') or {}
@@ -2037,9 +2418,23 @@ def _auto_generate(project_id, plan):
     platforms = generation.get('requested_platforms') or []
     branding = generation.get('branding') or {'outro_enabled': True, 'outro_version': 'v1'}
     skipped = []
+    video = None
     try:
         video = source(project_id)
-        derived_drafts, variants, events, coverage = _initial_derive(project_id, plan, video, generation, platforms, branding, skipped)
+        rescue_source = None
+        try:
+            derived_drafts, variants, events, coverage = _initial_derive(project_id, plan, video, generation, platforms, branding, skipped)
+        except JobDurationExceeded:
+            with suspend_clip_job_budget():
+                derived_drafts, variants, events, coverage, rescue_source = _build_budget_rescue_outputs(
+                    project_id, plan, video, generation, platforms, branding
+                )
+            if not variants:
+                raise
+            logger.warning(
+                'Studio production hit job_budget for %s; rescued %d variant(s) via %s',
+                project_id, len(variants), rescue_source,
+            )
 
         def persist(data):
             if _is_cancelled_record(data.get('analysis')) or _is_cancelled_record(data.get('generation')):
@@ -2051,6 +2446,9 @@ def _auto_generate(project_id, plan):
                 data['events'] = events
             if coverage and 'selection' in coverage:
                 data['generation']['game_selection'] = coverage
+            if rescue_source:
+                data['generation']['budget_rescued'] = True
+                data['generation']['budget_rescue_source'] = rescue_source
             if not variants:
                 if derived_drafts or events:
                     store.settle_attempt(
@@ -2070,13 +2468,21 @@ def _auto_generate(project_id, plan):
             data['generation'].update(status='rendering', skipped=skipped, started_at=data['generation'].get('started_at') or store.now(), **_generation_route(data.get('plan')))
             from backend.services.studio.failure_identity import carry_phase, carry_screening
             data['analysis'] = {**store.attempt_identity(data.get('analysis'), data.get('generation')), **carry_phase(data.get('analysis'), data.get('generation')), **carry_screening(data.get('analysis'), data.get('generation')), **_carried_progress(data.get('analysis')), 'status': 'running', 'phase': 'rendering', 'run_id': (data.get('analysis') or {}).get('run_id'), 'message': '正在生成可发布成片', 'instance': store.INSTANCE, 'created_at': store.now()}
-        store.change(project_id, persist)
+        if rescue_source:
+            with suspend_clip_job_budget():
+                store.change(project_id, persist)
+        else:
+            store.change(project_id, persist)
         if not variants:
             if derived_drafts or events:
                 mark_project(project_id, 'completed')
                 return
             raise UserFacingError('只找到适合作为素材的短高光，已保存在下方片段列表中，可继续剪辑。')
-        _dispatch_pending_variants(project_id)
+        if rescue_source:
+            with suspend_clip_job_budget():
+                _dispatch_pending_variants(project_id)
+        else:
+            _dispatch_pending_variants(project_id)
     except project_cancellation.JobStopped:
         return
     except Exception as error:
@@ -2112,12 +2518,27 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
     # platform is the whole job. Mixed selections still analyze, then skip only the long version.
     if min_sec and duration is not None and duration < min_sec and _platforms_are_long(platforms):
         _record_long_skips(platforms, (), skipped)
-        raise UserFacingError(sentence('no_complete_version'))
-    produced = _content_drafts(project_id, plan, video, platforms)
-    if isinstance(produced, tuple):
-        base_drafts, events, coverage = produced
+        raise UserFacingError(sentence('no_complete_version'), code='no_complete_version')
+    from backend.core.job_budget import touch_clip_job_progress
+    from backend.services.studio import production_checkpoint
+    cached_production = (
+        None if generation.get('fresh_retry')
+        else production_checkpoint.load_production_checkpoint(project_id, video, plan)
+    )
+    if cached_production is not None:
+        base_drafts, events, coverage = cached_production
+        logger.info('Reused production checkpoint for %s (%d drafts)', project_id, len(base_drafts))
     else:
-        base_drafts, events, coverage = produced, [], None
+        produced = _content_drafts(project_id, plan, video, platforms)
+        if isinstance(produced, tuple):
+            base_drafts, events, coverage = produced
+        else:
+            base_drafts, events, coverage = produced, [], None
+        if base_drafts:
+            production_checkpoint.save_production_checkpoint(
+                project_id, video, plan, base_drafts=base_drafts, events=events, coverage=coverage
+            )
+            touch_clip_job_progress()
     if (plan.get('content_type') == 'gameplay' and (plan.get('preferences') or {}).get('goal') == 'highlight'
             and base_drafts and all(d.get('origin') in ('visual-highlight', 'subtitle-highlight')
                                     and len(d['scenes']) == 1 for d in base_drafts)):
@@ -2198,6 +2619,8 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
             output_captions=_snapshotted_captions(generation),
             source_lang=src_lang, burned_language=burned_lang,
         )
+        if use_html and chosen:
+            draft = draft.model_copy(update={'html_template': chosen})
         derived_drafts.append(draft.model_dump())
         variants.append({
             'id': uuid.uuid4().hex, 'draft_id': draft.id, 'draft_revision': draft.revision,
@@ -2212,7 +2635,7 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
         })
     _queue_best_first(variants)
     if not variants:
-        raise UserFacingError(sentence('no_complete_version'))
+        raise UserFacingError(sentence('no_complete_version'), code='no_complete_version')
     return derived_drafts, variants, events, coverage
 
 
@@ -2971,6 +3394,8 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
                         except Exception:
                             video = None
                         pipeline_resume.clear_pipeline_cache(root / 'metadata', raw_dir=(video.parent if video is not None else root / 'raw'))
+                        from backend.services.studio import production_checkpoint
+                        production_checkpoint.clear_production_checkpoint(project_id)
                     except Exception:  # noqa: BLE001
                         pass
         store.write(project_id, state)
@@ -3132,6 +3557,8 @@ def _inspect(project_id, options, url, browser):
                 data['generation']['status'] = 'awaiting_confirmation'
         store.change(project_id, awaiting_confirmation)
         mark_project(project_id, 'pending', creative=plan['preferences'], awaiting_confirmation=True)
+    except project_cancellation.JobStopped:
+        return
     except Exception as error:
         store.raise_owned_read_error(error)
         logger.warning('Studio screening failed: %s', type(error).__name__)
@@ -3302,6 +3729,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
     contexts = []  # 1.5.7: failure_stage / http_status / upstream_error_type per failed goal (no text)
     diagnostics = []
     visual_error = None
+    visual_degraded_to_subtitle = False
     events = coverage = None
     subtitle_clips = None
     subtitle_error = None
@@ -3377,10 +3805,16 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                     if goal == 'highlight':
                         from backend.services.studio.subtitle_highlights import make_highlights
                         drafts = make_highlights(subtitle_clips, prefs, intelligence._probe(video).get('duration'))
+                        if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
+                            for d in drafts:
+                                d['fallback_origin'] = 'local_quick_cut'
                         store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
                     if goal == 'promo':
                         from backend.services.studio.subtitle_promo import make_promos
                         drafts = make_promos(project_id, subtitle_clips, prefs, intelligence._probe(video).get('duration'), instruction)
+                        if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
+                            for d in drafts:
+                                d['fallback_origin'] = 'local_quick_cut'
                         store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
                     mark_project(project_id, 'processing')
                     result_count += len(drafts) if (goal != 'content' or drafts) else len(subtitle_clips)
@@ -3392,6 +3826,31 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                     raise UserFacingError('请先在设置中配置视觉理解模型')
                 if visual_error is not None:
                     raise visual_error
+                if visual_degraded_to_subtitle:
+                    source_duration = intelligence._probe(video).get('duration')
+                    if goal == 'highlight':
+                        from backend.services.studio.subtitle_highlights import make_highlights
+                        drafts = make_highlights(subtitle_clips, prefs, source_duration)
+                    elif goal == 'promo':
+                        from backend.services.studio.subtitle_promo import make_promos
+                        drafts = make_promos(project_id, subtitle_clips, prefs, source_duration, instruction)
+                    else:
+                        drafts = _drafts_from_content_clips(
+                            project_id,
+                            subtitle_clips,
+                            prefs,
+                            float(source_duration or 0),
+                            window=(plan.get('overrides') or {}).get('source_window'),
+                            origin='subtitle-content',
+                            include_score=False,
+                        )
+                    if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
+                        for d in drafts:
+                            d['fallback_origin'] = 'local_quick_cut'
+                    store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
+                    result_count += len(drafts)
+                    succeeded_goals.append(goal)
+                    continue
                 if events is None:
                     try:
                         if plan.get('content_type') == 'gameplay' and 'highlight' in plan['selected_goals']:
@@ -3399,6 +3858,40 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                         else:
                             events, coverage = analyze(video, prefs, stage, instruction) if instruction else analyze(video, prefs, stage)
                     except Exception as error:
+                        if _can_fallback_visual_to_subtitle(error, video, plan):
+                            logger.warning(
+                                'Production visual analysis failed on %s (%s); degrading to subtitle route',
+                                project_id,
+                                type(error).__name__,
+                            )
+                            stage('画面分析异常，自动切回字幕分析')
+                            if subtitle_clips is None:
+                                subtitle_clips = run_content(project_id, video)
+                            visual_degraded_to_subtitle = True
+                            source_duration = intelligence._probe(video).get('duration')
+                            if goal == 'highlight':
+                                from backend.services.studio.subtitle_highlights import make_highlights
+                                drafts = make_highlights(subtitle_clips, prefs, source_duration)
+                            elif goal == 'promo':
+                                from backend.services.studio.subtitle_promo import make_promos
+                                drafts = make_promos(project_id, subtitle_clips, prefs, source_duration, instruction)
+                            else:
+                                drafts = _drafts_from_content_clips(
+                                    project_id,
+                                    subtitle_clips,
+                                    prefs,
+                                    float(source_duration or 0),
+                                    window=(plan.get('overrides') or {}).get('source_window'),
+                                    origin='subtitle-content',
+                                    include_score=False,
+                                )
+                            if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
+                                for d in drafts:
+                                    d['fallback_origin'] = 'local_quick_cut'
+                            store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
+                            result_count += len(drafts)
+                            succeeded_goals.append(goal)
+                            continue
                         # Both visual goals share one attempt, including its failure.
                         # A second paid scan requires a new explicit user confirmation.
                         visual_error = error
@@ -3417,6 +3910,8 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                 store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
                 result_count += len(drafts)
                 succeeded_goals.append(goal)
+            except (project_cancellation.JobStopped, project_cancellation.ProjectDeleted, project_cancellation.ServiceRestarted):
+                raise
             except Exception as error:
                 store.raise_owned_read_error(error)
                 failed_goals.append(goal)
@@ -3463,6 +3958,8 @@ def _produce_selected(project_id, plan, *, restore_source=None):
         with failure_in_hand(held):
             store.change(project_id, lambda data: store.settle_attempt(data, kind='production', analysis=result))
         mark_project(project_id, 'failed' if errors else 'completed', studio_draft_count=len(store.read(project_id)['drafts']))
+    except project_cancellation.JobStopped:
+        return
     except Exception as error:
         with suspend_clip_job_budget():
             store.raise_owned_read_error(error)

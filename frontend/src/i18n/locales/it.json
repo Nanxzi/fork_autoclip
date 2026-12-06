@@ -481,6 +481,8 @@
   "确认删除": "Conferma eliminazione",
   "确定要删除这个任务吗？删除后无法恢复。": "Eliminare questa attività? L'operazione non può essere annullata.",
   "任务已删除: {{value1}}": "Attività eliminata: {{value1}}",
+  "当前模型未能稳定返回结构化 JSON，建议一键切换为推荐模型后再生成。": "Questo modello non ha restituito JSON strutturato in modo affidabile. Passa a un modello consigliato prima di generare.",
+  "一键切换为 {{model}} 并重测": "Passa a {{model}} e riprova",
   "任务名称": "Nome attività",
   "执行中": "In esecuzione",
   "当前步骤": "Passaggio attuale",
@@ -1587,6 +1589,7 @@
   "包装未能完整生成，字幕暂不可用": "La grafica è incompleta; i sottotitoli non sono al momento disponibili",
   "包装未能完整生成，已使用原字幕": "La grafica era incompleta, quindi vengono usati i sottotitoli originali",
   "整条视频顶部显示，第二行为强调色。": "Mostrato in alto per tutto il video; la seconda riga usa il colore in evidenza.",
+  "快速保底成片 · 可编辑导出": "Taglio rapido di riserva · modificabile ed esportabile",
   "开头约 3 秒显示。": "Mostrato per circa 3 secondi all'inizio.",
   "标题第 {{n}} 行": "Riga titolo {{n}}",
   "第一行": "Prima riga",
@@ -2883,5 +2886,9 @@
   "publish.connectors.gateway_switcher": "Select global publishing gateway",
   "publish.connectors.upload_post_desc": "Supports multi-platform instant publish, scheduling, and multi-profile account groups (YouTube, TikTok, Instagram, X, LinkedIn, Threads, Bluesky).",
   "停止制作": "Interrompi generazione",
-  "已手动停止处理，可随时重试。": "Elaborazione interrotta manualmente. Puoi riprovare in qualsiasi momento."
+  "已手动停止处理，可随时重试。": "Elaborazione interrotta manualmente. Puoi riprovare in qualsiasi momento.",
+  "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Avanzamento salvato. Ricarica o cambia la chiave API, poi fai clic su Continua per riprendere dal punto salvato.",
+  "字幕识别暂不可用，已自动切换为画面分析继续制作。": "La trascrizione dei sottotitoli non è temporaneamente disponibile; passaggio automatico all'analisi visiva per continuare.",
+  "settings.certified.badge": "Consigliato · Testato",
+  "settings.certified.weak_model_hint": "Questo modello è più soggetto a timeout o errori di formato nell'analisi strutturata. Per risultati più stabili scegli un modello marcato Consigliato · Testato."
 }

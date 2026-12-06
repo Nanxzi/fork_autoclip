@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -58,9 +60,28 @@ class LoadedTemplate:
     installed_meta: dict | None = None
 
 
+_USER_TEMPLATES_ROOT_OVERRIDE: ContextVar[Path | None] = ContextVar(
+    'autoclip_user_templates_root_override',
+    default=None,
+)
+
+
 def user_templates_root() -> Path:
     """User-installed template directory under the isolated app data directory."""
+    override = _USER_TEMPLATES_ROOT_OVERRIDE.get()
+    if override is not None:
+        return override
     return get_data_directory() / 'templates'
+
+
+@contextmanager
+def override_user_templates_root(root: Path):
+    """Thread- and task-local override of `user_templates_root()` (safe under concurrency)."""
+    token = _USER_TEMPLATES_ROOT_OVERRIDE.set(root)
+    try:
+        yield root
+    finally:
+        _USER_TEMPLATES_ROOT_OVERRIDE.reset(token)
 
 
 def _strip_allowed_xmlns(text: str) -> str:
@@ -157,15 +178,29 @@ def _version_tuple(version: str) -> tuple[int, ...]:
 
 
 def load_user_templates(root: Path | None = None) -> dict[str, LoadedTemplate]:
-    """Scan user-installed templates; invalid folders are skipped rather than crashing."""
+    """Scan user-installed templates; invalid or unreadable folders are skipped rather than crashing."""
     base = root if root is not None else user_templates_root()
-    if not base.is_dir():
+    try:
+        if not base.is_dir():
+            return {}
+        entries = list(base.iterdir())
+    except OSError as error:
+        logger.warning('Skipping unreadable user templates directory %s: %s', base, error)
         return {}
+    folders: list[Path] = []
+    for path in entries:
+        if path.name.startswith(('.', '_')):
+            continue
+        try:
+            if path.is_dir():
+                folders.append(path)
+        except OSError as error:
+            logger.warning('Skipping unreadable user template entry %s: %s', path.name, error)
     found: dict[str, LoadedTemplate] = {}
-    for folder in sorted(path for path in base.iterdir() if path.is_dir() and not path.name.startswith(('.', '_'))):
+    for folder in sorted(folders):
         try:
             spec = load_folder(folder)
-        except TemplateRegistryError as error:
+        except (TemplateRegistryError, OSError) as error:
             logger.warning('Skipping invalid user template %s: %s', folder.name, error)
             continue
         found[spec.id] = LoadedTemplate(
