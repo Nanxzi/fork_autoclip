@@ -75,7 +75,7 @@ def _cut_audio_window(video: Path, start: float, end: float, out_wav: Path) -> P
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=600)
     if result.returncode != 0 or not out_wav.is_file():
-        raise PipelineFailure('SUBTITLE', f'按时间窗口提取音频失败: {(result.stderr or "")[-400:]}', code='source_window_cut_failed')
+        raise PipelineFailure('SUBTITLE', f'按时间窗口提取音频失败: {(result.stderr or "")[-400:]}', code='frame_extract_failed')
     return out_wav
 
 
@@ -500,7 +500,7 @@ class SimplePipelineAdapter:
             if not checked.ok:
                 from backend.services.studio import readiness
                 readiness.require_transcription(stage="SUBTITLE", srt_available=False)
-                raise checked.asr_failure or PipelineFailure("SUBTITLE", "转写不可用", code="asr_not_ready")
+                raise checked.asr_failure or PipelineFailure("SUBTITLE", "转写不可用", code="subtitle_setup")
             from backend.pipeline.concurrency import reset_limiter
             reset_limiter()
             self._preflight_llm()
@@ -672,6 +672,7 @@ class SimplePipelineAdapter:
                             "ANALYZE",
                             f"没有片段通过评分筛选（{len(timeline_data)} 个候选，阈值 {resolve_min_score_threshold()}）。",
                             HINT_LOWER_THRESHOLD,
+                            code="timeline_empty",
                         )
                     emit_progress(self.project_id, "ANALYZE", "内容分析完成", subpercent=100)
 

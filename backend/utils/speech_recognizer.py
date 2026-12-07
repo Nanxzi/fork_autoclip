@@ -57,6 +57,8 @@ class LanguageCode(str, Enum):
     RUSSIAN = "ru"
     # 阿拉伯文
     ARABIC = "ar"
+    # 波斯文
+    PERSIAN = "fa"
     # 葡萄牙文
     PORTUGUESE = "pt"
     # 意大利文
@@ -737,7 +739,7 @@ class SpeechRecognizer:
             # 检查ffmpeg是否可用
             ffmpeg_bin = get_ffmpeg_path()
             result = subprocess.run([ffmpeg_bin, '-version'], 
-                                  capture_output=True, text=True, timeout=10)
+                                  capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10)
             if result.returncode != 0:
                 raise SpeechRecognitionError("ffmpeg不可用，请安装ffmpeg")
             
@@ -1494,10 +1496,12 @@ def generate_subtitle_for_video(video_path: Path, output_path: Optional[Path] = 
     selection = model_settings.transcription if model_settings else None
     def _run_sensevoice_local(reason: str = 'selected') -> Path:
         from backend.core import llm_usage
+        from backend.core.job_budget import pause_clip_job_budget
         from backend.services.sensevoice_runtime import transcribe
         started = time.monotonic()
         logger.info('Local ASR started: provider=sensevoice_local model=SenseVoiceSmall language=%s reason=%s', language, reason)
-        result = transcribe(Path(video_path), output_path, language, timeout)
+        with pause_clip_job_budget():
+            result = transcribe(Path(video_path), output_path, language, timeout)
         elapsed = round(time.monotonic() - started, 2)
         record_asr_info(asr_provider='sensevoice_local', asr_model='SenseVoiceSmall', asr_route='local')
         llm_usage.record_asr('sensevoice_local', 'SenseVoiceSmall', route='local', seconds=elapsed)

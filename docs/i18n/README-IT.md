@@ -343,6 +343,14 @@ Misurato su un Mac Apple Silicon (costo LLM stimato con `qwen-plus`; esclude ASR
 
 ## Sponsor ❤️
 
+<p>
+  <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><img src="../sponsors/modelgo-banner-en.jpg" alt="ModelGo" width="100%"></a>
+</p>
+
+<p>Grazie a <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>ModelGo</strong></a> per la sponsorizzazione principale di AutoClip! <strong>ModelGo</strong> è un gateway AI completo per sviluppatori, team e aziende con Claude, GPT, Gemini, DeepSeek e modelli multimodali per immagini, audio e video. Compatibile con i protocolli OpenAI e Anthropic, disponibilità del <strong>99,99%</strong>, supporto 24/7, fatturazione per chiamata e limiti di budget.</p>
+
+<p>🎁 Registrati tramite questo <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>link esclusivo AutoClip</strong></a> per <strong>40% di sconto su DeepSeek V4.1 Flash</strong> e fino a <strong>$25 di credito bonus</strong> sulla prima ricarica · <a href="../MODELGO_SETUP.en.md">Guida</a></p>
+
 <table>
   <tr>
     <td align="center" width="140">
@@ -364,12 +372,66 @@ Misurato su un Mac Apple Silicon (costo LLM stimato con `qwen-plus`; esclude ASR
   </tr>
 </table>
 
-## Trascrizione cloud (Alibaba Cloud)
+### Infrastruttura e supporter Open Source
 
-*Link di affiliazione (separato dallo sponsor sopra):* registrati su Alibaba Cloud, crea una API key nella console Bailian e attiva l'ASR cloud Bailian in **Impostazioni → Modelli predefiniti → Voce in sottotitoli**.
+Grazie ai programmi open-source e startup che supportano lo sviluppo, la sicurezza CI, la documentazione e la localizzazione globale di AutoClip:
 
-1. [Registrazione Alibaba Cloud](https://www.aliyun.com/benefit?userCode=qmyj6jch) (link di affiliazione)
-2. [Console Bailian](https://bailian.console.aliyun.com/) — crea la tua API key
+<table>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://sentry.io/for/open-source/"><img src="../sponsors/oss/sentry.svg" alt="Sentry" width="40" height="40"></a><br>
+      <a href="https://sentry.io/for/open-source/"><strong>Sentry</strong></a><br>
+      <sub>Monitoraggio errori</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://posthog.com/"><img src="../sponsors/oss/posthog.svg" alt="PostHog" width="40" height="40"></a><br>
+      <a href="https://posthog.com/"><strong>PostHog</strong></a><br>
+      <sub>Analisi prodotto</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.cloudflare.com/"><img src="../sponsors/oss/cloudflare.svg" alt="Cloudflare" width="40" height="40"></a><br>
+      <a href="https://www.cloudflare.com/"><strong>Cloudflare</strong></a><br>
+      <sub>Edge, DNS e R2</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://mintlify.com/"><img src="../sponsors/oss/mintlify.svg" alt="Mintlify" width="40" height="40"></a><br>
+      <a href="https://mintlify.com/"><strong>Mintlify</strong></a><br>
+      <sub>Piattaforma docs</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://docsearch.algolia.com/"><img src="../sponsors/oss/algolia.svg" alt="Algolia" width="40" height="40"></a><br>
+      <a href="https://docsearch.algolia.com/"><strong>Algolia</strong></a><br>
+      <sub>DocSearch</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://crowdin.com/project/autoclip"><img src="../sponsors/oss/crowdin.svg" alt="Crowdin" width="40" height="40"></a><br>
+      <a href="https://crowdin.com/project/autoclip"><strong>Crowdin</strong></a><br>
+      <sub>Localizzazione</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.coderabbit.ai/"><img src="../sponsors/oss/coderabbit.svg" alt="CodeRabbit" width="40" height="40"></a><br>
+      <a href="https://www.coderabbit.ai/"><strong>CodeRabbit</strong></a><br>
+      <sub>Revisione PR con IA</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://snyk.io/"><img src="../sponsors/oss/snyk.svg" alt="Snyk" width="40" height="40"></a><br>
+      <a href="https://snyk.io/"><strong>Snyk</strong></a><br>
+      <sub>Sicurezza CI</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://about.codecov.io/"><img src="../sponsors/oss/codecov.svg" alt="Codecov" width="40" height="40"></a><br>
+      <a href="https://about.codecov.io/"><strong>Codecov</strong></a><br>
+      <sub>Copertura test</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://github.com/features/copilot"><img src="../sponsors/oss/githubcopilot.svg" alt="GitHub Copilot" width="40" height="40"></a><br>
+      <a href="https://github.com/features/copilot"><strong>GitHub Copilot</strong></a><br>
+      <sub>IA per maintainer</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 

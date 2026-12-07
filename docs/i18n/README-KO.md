@@ -290,6 +290,14 @@ Docker 안 `localhost`는 컨테이너입니다. 호스트 모델은 컨테이�
 
 ## 후원에 감사드립니다 ❤️
 
+<p>
+  <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><img src="../sponsors/modelgo-banner-en.jpg" alt="ModelGo" width="100%"></a>
+</p>
+
+<p>AutoClip 플래그십 스폰서 <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>ModelGo</strong></a>에 감사드립니다! <strong>ModelGo</strong>는 개발자·팀·기업을 위한 올인원 AI 모델 게이트웨이로 Claude, GPT, Gemini, DeepSeek 및 최신 이미지·오디오·비디오 멀티모달 모델을 지원합니다. OpenAI 및 Anthropic 프로토콜 호환, <strong>99.99%</strong> 가용성, 24/7 기술 지원, 호출별 비용 조회 및 예산 한도 관리를 제공합니다.</p>
+
+<p>🎁 <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>AutoClip 전용 링크</strong></a>로 가입 시 <strong>DeepSeek V4.1 Flash 40% 할인</strong>, 첫 충전 시 최대 <strong>$25 보너스</strong> · <a href="../MODELGO_SETUP.en.md">설정 가이드</a></p>
+
 <table>
   <tr>
     <td align="center" width="140">
@@ -310,6 +318,69 @@ Docker 안 `localhost`는 컨테이너입니다. 호스트 모델은 컨테이�
     </td>
   </tr>
 </table>
+
+### 오픈소스 인프라 및 도구 지원
+
+AutoClip의 엔지니어링, CI 보안, 문서화 및 다국어 현지화를 지원해 주는 오픈소스·스타트업 프로그램에 감사드립니다:
+
+<table>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://sentry.io/for/open-source/"><img src="../sponsors/oss/sentry.svg" alt="Sentry" width="40" height="40"></a><br>
+      <a href="https://sentry.io/for/open-source/"><strong>Sentry</strong></a><br>
+      <sub>오류 및 크래시 모니터링</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://posthog.com/"><img src="../sponsors/oss/posthog.svg" alt="PostHog" width="40" height="40"></a><br>
+      <a href="https://posthog.com/"><strong>PostHog</strong></a><br>
+      <sub>제품 분석</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.cloudflare.com/"><img src="../sponsors/oss/cloudflare.svg" alt="Cloudflare" width="40" height="40"></a><br>
+      <a href="https://www.cloudflare.com/"><strong>Cloudflare</strong></a><br>
+      <sub>엣지, DNS 및 R2</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://mintlify.com/"><img src="../sponsors/oss/mintlify.svg" alt="Mintlify" width="40" height="40"></a><br>
+      <a href="https://mintlify.com/"><strong>Mintlify</strong></a><br>
+      <sub>문서 플랫폼</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://docsearch.algolia.com/"><img src="../sponsors/oss/algolia.svg" alt="Algolia" width="40" height="40"></a><br>
+      <a href="https://docsearch.algolia.com/"><strong>Algolia</strong></a><br>
+      <sub>DocSearch 검색</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://crowdin.com/project/autoclip"><img src="../sponsors/oss/crowdin.svg" alt="Crowdin" width="40" height="40"></a><br>
+      <a href="https://crowdin.com/project/autoclip"><strong>Crowdin</strong></a><br>
+      <sub>다국어 현지화</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.coderabbit.ai/"><img src="../sponsors/oss/coderabbit.svg" alt="CodeRabbit" width="40" height="40"></a><br>
+      <a href="https://www.coderabbit.ai/"><strong>CodeRabbit</strong></a><br>
+      <sub>AI PR 코드 리뷰</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://snyk.io/"><img src="../sponsors/oss/snyk.svg" alt="Snyk" width="40" height="40"></a><br>
+      <a href="https://snyk.io/"><strong>Snyk</strong></a><br>
+      <sub>CI 보안 스캔</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://about.codecov.io/"><img src="../sponsors/oss/codecov.svg" alt="Codecov" width="40" height="40"></a><br>
+      <a href="https://about.codecov.io/"><strong>Codecov</strong></a><br>
+      <sub>테스트 커버리지</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://github.com/features/copilot"><img src="../sponsors/oss/githubcopilot.svg" alt="GitHub Copilot" width="40" height="40"></a><br>
+      <a href="https://github.com/features/copilot"><strong>GitHub Copilot</strong></a><br>
+      <sub>OSS 메인테이너 AI</sub>
+    </td>
+  </tr>
+</table>
+
+---
 
 ## 자주 묻는 질문
 

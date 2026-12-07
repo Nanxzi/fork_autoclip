@@ -445,12 +445,15 @@ def _upload_presigned_video(
     cfg: ZernioConfig,
     video_path: Path,
 ) -> str:
-    presign_resp = http.post(
-        f"{cfg.base_url}/media/presign",
-        headers={**_headers(cfg), "Content-Type": "application/json"},
-        json={"filename": video_path.name, "contentType": "video/mp4"},
-        timeout=30,
-    )
+    try:
+        presign_resp = http.post(
+            f"{cfg.base_url}/media/presign",
+            headers={**_headers(cfg), "Content-Type": "application/json"},
+            json={"filename": video_path.name, "contentType": "video/mp4"},
+            timeout=30,
+        )
+    except requests.exceptions.RequestException as exc:
+        raise ZernioError(f"申请 Zernio 上传地址网络超时或连接失败，请检查网络后重试: {exc}") from None
     presign_data = _raise_for_response(presign_resp, "申请 Zernio 上传地址")
     if not isinstance(presign_data, dict):
         raise ZernioError("Zernio 预签名接口返回格式异常")
@@ -458,13 +461,27 @@ def _upload_presigned_video(
     public_url = _http_url(presign_data.get("publicUrl") or presign_data.get("public_url") or presign_data.get("url"))
     if not upload_url or not upload_url.startswith("https://") or not public_url:
         raise ZernioError("Zernio 未返回有效的 HTTPS uploadUrl / publicUrl")
-    with video_path.open("rb") as handle:
-        put_resp = http.put(
-            upload_url,
-            headers={"Content-Type": "video/mp4"},
-            data=handle,
-            timeout=(30, 900),
-        )
+    put_resp = None
+    last_net_exc: requests.exceptions.RequestException | None = None
+    for attempt in range(2):
+        try:
+            with video_path.open("rb") as handle:
+                put_resp = http.put(
+                    upload_url,
+                    headers={"Content-Type": "video/mp4"},
+                    data=handle,
+                    timeout=(30, 900),
+                )
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_net_exc = exc
+            if attempt == 0:
+                continue
+        except requests.exceptions.RequestException as exc:
+            last_net_exc = exc
+            break
+    if put_resp is None:
+        raise ZernioError(f"上传视频到 Zernio 存储超时或连接中断，请检查网络后重试: {last_net_exc}") from None
     if put_resp.status_code >= 400:
         raise ZernioError(
             f"上传视频到 Zernio 存储失败（HTTP {put_resp.status_code}）: {(put_resp.text or '')[:300]}",
@@ -591,7 +608,8 @@ def publish_clip(
     if clip.get("strategy_id"):
         from backend.services.platform_strategy import platform_strategy
         from backend.services.studio.packaging import foreign_for
-        if platform_strategy(clip["strategy_id"]).audience_language == "en" and foreign_for("en", title):
+        audience = clip.get("audience_language") or platform_strategy(clip["strategy_id"]).audience_language
+        if audience == "en" and foreign_for("en", title):
             raise ZernioError("这个平台的标题需要是英文，请在发布页填写英文标题后再发布", 400)
 
     video_path = Path(export["path"])
@@ -844,16 +862,21 @@ def _run_job(job_id: str, req: ZernioPublishRequest) -> None:
         if result.get("warning"):
             job["warning"] = result["warning"]
         _remember_job(job, suppress_disk_error=True)
-    except Exception as exc:
-        logger.exception("Zernio 发布失败")
+    except ZernioError as exc:
+        from backend.core.log_redaction import redact_text
+        logger.warning("Zernio 发布未完成: status=%s reason=%s", exc.status_code, redact_text(str(exc))[:200])
         extra_post_id = (
             exc.payload.get("accepted_post_id")
-            if isinstance(exc, ZernioError) and isinstance(exc.payload, dict)
+            if isinstance(exc.payload, dict)
             else None
         )
         job.update(status="failed", error=str(exc)[:500])
         if extra_post_id:
             job["accepted_post_id"] = extra_post_id
+        _remember_job(job, suppress_disk_error=True)
+    except Exception as exc:
+        logger.exception("Zernio 发布失败")
+        job.update(status="failed", error=str(exc)[:500])
         _remember_job(job, suppress_disk_error=True)
 
 

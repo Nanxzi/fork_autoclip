@@ -2890,5 +2890,9 @@
   "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Đã lưu tiến trình. Nạp tiền hoặc đổi API key rồi nhấn Tiếp tục để chạy tiếp từ điểm dừng.",
   "字幕识别暂不可用，已自动切换为画面分析继续制作。": "Nhận dạng phụ đề tạm thời không khả dụng; đã tự động chuyển sang phân tích hình ảnh để tiếp tục.",
   "settings.certified.badge": "Khuyên dùng · Ổn định",
-  "settings.certified.weak_model_hint": "Mô hình này dễ gặp quá thời gian hoặc lỗi định dạng khi cắt video có cấu trúc. Để ổn định hơn, hãy ưu tiên mô hình có nhãn Khuyên dùng · Ổn định."
+  "settings.certified.weak_model_hint": "Mô hình này dễ gặp quá thời gian hoặc lỗi định dạng khi cắt video có cấu trúc. Để ổn định hơn, hãy ưu tiên mô hình có nhãn Khuyên dùng · Ổn định.",
+  "语音合成 / 音频": "Giọng nói & Âm thanh",
+  "其它类型": "Loại khác",
+  "本地模型所需内存超过当前可用内存，请换更小的模型（如 4B/7B）或改用云端模型。": "Mô hình cục bộ cần nhiều bộ nhớ hơn mức khả dụng hiện tại. Hãy chuyển sang mô hình nhỏ hơn (như 4B/7B) hoặc dùng mô hình đám mây.",
+  "当前地区暂不支持直接访问该模型接口，请切换网络地区、使用中转接口或更换其他模型服务商。": "Khu vực hiện tại của bạn không hỗ trợ truy cập trực tiếp vào API mô hình này. Hãy đổi khu vực mạng, dùng điểm cuối trung gian hoặc chọn nhà cung cấp khác."
 }

@@ -2890,5 +2890,9 @@
   "已保留当前进度，充值或切换 Key 后点击「继续」即可断点续跑": "Progression sauvegardée. Rechargez ou changez votre clé API, puis cliquez sur Continuer pour reprendre au point de sauvegarde.",
   "字幕识别暂不可用，已自动切换为画面分析继续制作。": "La transcription des sous-titres est temporairement indisponible ; passage automatique à l'analyse visuelle pour continuer.",
   "settings.certified.badge": "Recommandé · Fiable",
-  "settings.certified.weak_model_hint": "Ce modèle est plus sujet aux délais dépassés ou aux sorties invalides en découpage structuré. Pour plus de fiabilité, choisissez un modèle marqué Recommandé · Fiable."
+  "settings.certified.weak_model_hint": "Ce modèle est plus sujet aux délais dépassés ou aux sorties invalides en découpage structuré. Pour plus de fiabilité, choisissez un modèle marqué Recommandé · Fiable.",
+  "语音合成 / 音频": "Voix et audio",
+  "其它类型": "Autres types",
+  "本地模型所需内存超过当前可用内存，请换更小的模型（如 4B/7B）或改用云端模型。": "Le modèle local nécessite plus de mémoire que celle disponible actuellement. Passez à un modèle plus petit (comme 4B/7B) ou utilisez un modèle cloud.",
+  "当前地区暂不支持直接访问该模型接口，请切换网络地区、使用中转接口或更换其他模型服务商。": "L'accès direct à l'API de ce modèle n'est pas pris en charge dans votre région actuelle. Changez de région réseau, utilisez un relais ou choisissez un autre fournisseur."
 }

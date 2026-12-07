@@ -292,6 +292,14 @@ Bên trong Docker, `localhost` trỏ tới chính container đó. Hãy trỏ t�
 
 ## Đặc biệt cảm ơn ❤️
 
+<p>
+  <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><img src="../sponsors/modelgo-banner-en.jpg" alt="ModelGo" width="100%"></a>
+</p>
+
+<p>Cảm ơn <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>ModelGo</strong></a> đã tài trợ chính cho AutoClip! <strong>ModelGo</strong> là nền tảng tổng hợp mô hình AI tất cả trong một cho lập trình viên, đội nhóm và doanh nghiệp — cung cấp Claude, GPT, Gemini, DeepSeek cùng các mô hình hình ảnh, âm thanh và video mới nhất. Tương thích giao thức OpenAI và Anthropic, độ ổn định <strong>99,99%</strong>, hỗ trợ kỹ thuật 24/7, minh bạch chi phí từng lượt gọi và quản lý hạn mức ngân sách.</p>
+
+<p>🎁 Đăng ký qua <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>liên kết độc quyền AutoClip</strong></a> để nhận <strong>ưu đãi giảm 40% DeepSeek V4.1 Flash</strong> và thưởng tới <strong>$25</strong> cho lần nạp đầu tiên · <a href="../MODELGO_SETUP.en.md">Hướng dẫn</a></p>
+
 <table>
   <tr>
     <td align="center" width="140">
@@ -313,14 +321,68 @@ Bên trong Docker, `localhost` trỏ tới chính container đó. Hãy trỏ t�
   </tr>
 </table>
 
-## Liên kết giới thiệu
+### Hạ tầng & Đối tác hỗ trợ Mã nguồn mở
 
-Đây là liên kết giới thiệu của tác giả, tách biệt với các nhà tài trợ ở trên.
+Chân thành cảm ơn các chương trình mã nguồn mở và khởi nghiệp đã hỗ trợ kỹ thuật, bảo mật CI, tài liệu và bản địa hóa toàn cầu cho AutoClip:
 
-Sử dụng liên kết này để đăng ký tài khoản Alibaba Cloud hoặc nhận ưu đãi, sau đó tạo khóa API trong bảng điều khiển Bailian. Trong AutoClip, mở Cài đặt → Mô hình mặc định → “Chuyển giọng nói thành phụ đề” để dùng dịch vụ chuyển giọng nói đám mây Bailian. Âm thanh sẽ được tải lên đám mây.
+<table>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://sentry.io/for/open-source/"><img src="../sponsors/oss/sentry.svg" alt="Sentry" width="40" height="40"></a><br>
+      <a href="https://sentry.io/for/open-source/"><strong>Sentry</strong></a><br>
+      <sub>Giám sát lỗi</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://posthog.com/"><img src="../sponsors/oss/posthog.svg" alt="PostHog" width="40" height="40"></a><br>
+      <a href="https://posthog.com/"><strong>PostHog</strong></a><br>
+      <sub>Phân tích sản phẩm</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.cloudflare.com/"><img src="../sponsors/oss/cloudflare.svg" alt="Cloudflare" width="40" height="40"></a><br>
+      <a href="https://www.cloudflare.com/"><strong>Cloudflare</strong></a><br>
+      <sub>Edge, DNS &amp; R2</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://mintlify.com/"><img src="../sponsors/oss/mintlify.svg" alt="Mintlify" width="40" height="40"></a><br>
+      <a href="https://mintlify.com/"><strong>Mintlify</strong></a><br>
+      <sub>Nền tảng tài liệu</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://docsearch.algolia.com/"><img src="../sponsors/oss/algolia.svg" alt="Algolia" width="40" height="40"></a><br>
+      <a href="https://docsearch.algolia.com/"><strong>Algolia</strong></a><br>
+      <sub>DocSearch</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://crowdin.com/project/autoclip"><img src="../sponsors/oss/crowdin.svg" alt="Crowdin" width="40" height="40"></a><br>
+      <a href="https://crowdin.com/project/autoclip"><strong>Crowdin</strong></a><br>
+      <sub>Bản địa hóa</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.coderabbit.ai/"><img src="../sponsors/oss/coderabbit.svg" alt="CodeRabbit" width="40" height="40"></a><br>
+      <a href="https://www.coderabbit.ai/"><strong>CodeRabbit</strong></a><br>
+      <sub>AI đánh giá PR</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://snyk.io/"><img src="../sponsors/oss/snyk.svg" alt="Snyk" width="40" height="40"></a><br>
+      <a href="https://snyk.io/"><strong>Snyk</strong></a><br>
+      <sub>Bảo mật CI</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://about.codecov.io/"><img src="../sponsors/oss/codecov.svg" alt="Codecov" width="40" height="40"></a><br>
+      <a href="https://about.codecov.io/"><strong>Codecov</strong></a><br>
+      <sub>Độ phủ kiểm thử</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://github.com/features/copilot"><img src="../sponsors/oss/githubcopilot.svg" alt="GitHub Copilot" width="40" height="40"></a><br>
+      <a href="https://github.com/features/copilot"><strong>GitHub Copilot</strong></a><br>
+      <sub>AI cho Maintainer</sub>
+    </td>
+  </tr>
+</table>
 
-1. [Liên kết giới thiệu của tác giả](https://www.aliyun.com/benefit?userCode=qmyj6jch): đăng ký hoặc nhận ưu đãi.
-2. [Bảng điều khiển Bailian](https://bailian.console.aliyun.com/): tạo khóa API.
+---
 
 ## Câu hỏi thường gặp (FAQ)
 

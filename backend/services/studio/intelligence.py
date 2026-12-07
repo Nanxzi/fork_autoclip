@@ -125,31 +125,34 @@ def text_json(prompt, data):
         except ValueError:  # 200 but not JSON -> a model failure, never our "validation"
             raise ModelResponseInvalid('文字模型返回的内容不是有效 JSON，请重试') from None
 
+    from backend.core.llm_stream import recover_json_from_reasoning
     call_with_retry = getattr(client, 'call_with_retry', None)
-    if callable(call_with_retry):
-        try:
-            sig = inspect.signature(call_with_retry)
-            accepts_validator = 'response_validator' in sig.parameters or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            accepts_validator = False
-        if accepts_validator:
-            call_with_retry(prompt, data, response_validator=_validate)
-            return parsed_box['value']
-        response = call_with_retry(prompt, data)
-    else:
-        response = client.call(prompt, data)
+    with recover_json_from_reasoning(True):
+        if callable(call_with_retry):
+            try:
+                sig = inspect.signature(call_with_retry)
+                accepts_validator = 'response_validator' in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_validator = False
+            if accepts_validator:
+                call_with_retry(prompt, data, response_validator=_validate)
+                return parsed_box['value']
+            response = call_with_retry(prompt, data)
+        else:
+            response = client.call(prompt, data)
     _validate(response)
     return parsed_box['value']
 
 class VisionRequestError(RuntimeError):
     """Stable diagnostics without URLs, prompts, keys or provider response bodies."""
-    def __init__(self, code, message, *, elapsed_seconds=0, http_status=None):
+    def __init__(self, code, message, *, elapsed_seconds=0, http_status=None, upstream_error_type=None):
         super().__init__(message)
         self.code = code
         self.elapsed_seconds = round(max(0, elapsed_seconds), 2)
         self.http_status = http_status
+        self.upstream_error_type = upstream_error_type
         self.phase = 'request'
 
     def diagnostics(self):
@@ -317,6 +320,15 @@ def vision_call(content, config=None, *, allow_event_list=False, allow_frame_ste
     native = gemini_transport.is_official_gemini(config.get('provider', ''), base)
     is_siwc = config.get('auth_mode') == 'oauth_siwc'
 
+    tried_strip_gemini_thinking = False
+    user_extra_body = config.get('extra_body') if isinstance(config.get('extra_body'), dict) else {}
+    user_req_opts = config.get('request_options') if isinstance(config.get('request_options'), dict) else {}
+    user_set_gemini_thinking = any(
+        k in src
+        for src in (config, user_extra_body, user_req_opts)
+        for k in ('thinking_budget', 'thinking_level', 'thinkingConfig', 'thinking_config')
+    )
+
     def build_body(name):
         max_tokens = int(config['max_tokens']) if config.get('max_tokens') else (1000 if config.get('quick_screening') else 4000)
         payload = {'model': name, 'messages': [{'role': 'user', 'content': content}], 'max_tokens': max_tokens}
@@ -327,8 +339,9 @@ def vision_call(content, config=None, *, allow_event_list=False, allow_frame_ste
         if disables_qwen_thinking(name, base):
             # Qwen3.5–3.8 on Bailian think by default (RC156 Win QA #18); allowlist only, see llm_providers.
             payload['enable_thinking'] = False
-        if native and name.removeprefix('models/').lower().startswith('gemini-2.5-flash') and 'thinking_budget' not in config:
-            payload['thinking_budget'] = 0
+        if native and not user_set_gemini_thinking and not tried_strip_gemini_thinking:
+            from backend.core.llm_providers import gemini_low_thinking_kwargs
+            payload.update(gemini_low_thinking_kwargs(name))
         elif not native:
             payload = _ollama_thinking_chat_kwargs(base, guarded_chat_kwargs(base, payload))
         # Long vision thinks keep the socket alive. A refusal or a JSON 2xx is read in load().
@@ -382,7 +395,12 @@ def vision_call(content, config=None, *, allow_event_list=False, allow_frame_ste
                     if exc.code == 'subscription_reconnect' or exc.http_status in (401, 403):
                         raise failure('authentication', exc.message, exc.http_status) from None
                     if exc.code == 'subscription_quota' or exc.http_status == 402:
-                        raise failure('insufficient_quota', exc.message, exc.http_status) from None
+                        raise failure(
+                            'provider_error',
+                            exc.message,
+                            exc.http_status,
+                            upstream_error_type='insufficient_quota',
+                        ) from None
                     if exc.http_status in (400, 422):
                         low_msg = (exc.message or '').lower()
                         if any(tok in low_msg for tok in ('image', 'vision', 'multimodal', 'unsupported', 'media')):
@@ -436,8 +454,14 @@ def vision_call(content, config=None, *, allow_event_list=False, allow_frame_ste
     from backend.core.llm_emit import begin_logical_call
     begin_logical_call()  # E2: each vision call counts its own retry once
 
-    def failure(code, message, status=None):
-        return VisionRequestError(code, message, elapsed_seconds=time.monotonic()-started, http_status=status)
+    def failure(code, message, status=None, *, upstream_error_type=None):
+        return VisionRequestError(
+            code,
+            message,
+            elapsed_seconds=time.monotonic() - started,
+            http_status=status,
+            upstream_error_type=upstream_error_type,
+        )
 
     class _SIWCRetryableVisionError(Exception):
         def __init__(self, code: str, message: str, status: int | None = None):
@@ -452,6 +476,7 @@ def vision_call(content, config=None, *, allow_event_list=False, allow_frame_ste
     tried_frame_stepdown = False
     tried_transient_retry = False
     tried_gemini_models: set[str] = {model.removeprefix('models/').strip().lower()}
+    pending_gemini_models: list[str] = []
     tried_preset_models: set[str] = {model.strip().lower()}
     preset_candidates = ()
     if allow_substitute and not is_siwc:
@@ -566,27 +591,43 @@ def vision_call(content, config=None, *, allow_event_list=False, allow_frame_ste
                 from backend.core.llm_retry import studio_code_for
                 from backend.core.upstream_errors import UpstreamErrorType, classify_upstream_error
                 info = classify_upstream_error(status, detail)
+                # Official Gemini: if a 3.x/4.x model rejects thinkingLevel/thinkingBudget with HTTP 400, strip and retry once.
+                if (
+                    native
+                    and status == 400
+                    and not tried_strip_gemini_thinking
+                    and ('thinking_level' in body or 'thinking_budget' in body)
+                    and any(tok in (detail or '').lower() for tok in ('thinking', 'thinkingconfig', 'thinkinglevel', 'thinkingbudget'))
+                ):
+                    tried_strip_gemini_thinking = True
+                    _telem['retries'] += 1
+                    body = build_body(model)
+                    continue
                 # Official Gemini retired preset / 2.5->3.x 404 or clip-job 429(rate-limit)/503 fallback.
                 if native and (
                     status in (404, 503)
                     or (status == 429 and info.error_type is not UpstreamErrorType.INSUFFICIENT_QUOTA)
                 ):
                     from backend.core.job_budget import clip_job_active
-                    gemini_candidates = [
+                    fresh_candidates = [
                         c for c in gemini_fallback_candidates(
                             model,
                             status,
                             active_clip_job=bool(clip_job_active() or config.get('quick_screening')),
                         )
-                        if c not in tried_gemini_models
+                        if c not in tried_gemini_models and c not in pending_gemini_models
                     ]
-                    if gemini_candidates:
+                    if fresh_candidates:
+                        pending_gemini_models.extend(fresh_candidates)
+                    next_gemini = next((c for c in pending_gemini_models if c not in tried_gemini_models), None)
+                    if next_gemini:
                         can_fallback = True
                         if status == 429:
                             from backend.core.llm_degrade import consume_chunk_call
                             can_fallback = consume_chunk_call()
                         if can_fallback:
-                            model = gemini_candidates[0]
+                            pending_gemini_models.remove(next_gemini)
+                            model = next_gemini
                             tried_gemini_models.add(model)
                             _telem['retries'] += 1
                             body = build_body(model)

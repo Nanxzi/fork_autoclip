@@ -292,6 +292,14 @@ Innerhalb von Docker verweist `localhost` auf den Container selbst. Gib dort ein
 
 ## Besonderer Dank ❤️
 
+<p>
+  <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><img src="../sponsors/modelgo-banner-en.jpg" alt="ModelGo" width="100%"></a>
+</p>
+
+<p>Vielen Dank an <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>ModelGo</strong></a> für das Hauptsponsoring von AutoClip! <strong>ModelGo</strong> ist ein All-in-One-KI-Gateway für Entwickler, Teams und Unternehmen mit Claude, GPT, Gemini, DeepSeek sowie modernen Bild-, Audio- und Videomodellen. Kompatibel mit OpenAI- und Anthropic-Protokollen, <strong>99,99%</strong> Verfügbarkeit, 24/7-Support, transparenter Abrechnung pro Aufruf und Budgetlimits.</p>
+
+<p>🎁 Über diesen <a href="https://modelgo.ai/?utm_source=autoclip&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=autoclip&amp;ad_group_id=readme"><strong>exklusiven AutoClip-Link</strong></a> registrieren für <strong>40% Rabatt auf DeepSeek V4.1 Flash</strong> und bis zu <strong>$25 Bonusguthaben</strong> bei der ersten Aufladung · <a href="../MODELGO_SETUP.en.md">Anleitung</a></p>
+
 <table>
   <tr>
     <td align="center" width="140">
@@ -313,14 +321,68 @@ Innerhalb von Docker verweist `localhost` auf den Container selbst. Gib dort ein
   </tr>
 </table>
 
-## Empfehlungslink
+### Open-Source-Infrastruktur & Unterstützer
 
-Dies ist der persönliche Empfehlungslink des Autors. Er ist unabhängig von den oben genannten Sponsoren.
+Vielen Dank an die Open-Source- und Startup-Programme, die Entwicklung, CI-Sicherheit, Dokumentation und globale Lokalisierung von AutoClip unterstützen:
 
-Nutze ihn, um dich bei Alibaba Cloud zu registrieren oder das Angebot zu sichern, und erstelle anschließend einen API-Key in der Bailian-Konsole. Öffne in AutoClip Einstellungen → Standardmodelle → „Speech to subtitles“, um die Bailian-Cloud-Transkription zu nutzen. Das Audio wird dabei in die Cloud hochgeladen.
+<table>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://sentry.io/for/open-source/"><img src="../sponsors/oss/sentry.svg" alt="Sentry" width="40" height="40"></a><br>
+      <a href="https://sentry.io/for/open-source/"><strong>Sentry</strong></a><br>
+      <sub>Fehlerüberwachung</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://posthog.com/"><img src="../sponsors/oss/posthog.svg" alt="PostHog" width="40" height="40"></a><br>
+      <a href="https://posthog.com/"><strong>PostHog</strong></a><br>
+      <sub>Produktanalyse</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.cloudflare.com/"><img src="../sponsors/oss/cloudflare.svg" alt="Cloudflare" width="40" height="40"></a><br>
+      <a href="https://www.cloudflare.com/"><strong>Cloudflare</strong></a><br>
+      <sub>Edge, DNS &amp; R2</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://mintlify.com/"><img src="../sponsors/oss/mintlify.svg" alt="Mintlify" width="40" height="40"></a><br>
+      <a href="https://mintlify.com/"><strong>Mintlify</strong></a><br>
+      <sub>Doku-Plattform</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://docsearch.algolia.com/"><img src="../sponsors/oss/algolia.svg" alt="Algolia" width="40" height="40"></a><br>
+      <a href="https://docsearch.algolia.com/"><strong>Algolia</strong></a><br>
+      <sub>DocSearch</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="166">
+      <a href="https://crowdin.com/project/autoclip"><img src="../sponsors/oss/crowdin.svg" alt="Crowdin" width="40" height="40"></a><br>
+      <a href="https://crowdin.com/project/autoclip"><strong>Crowdin</strong></a><br>
+      <sub>Lokalisierung</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://www.coderabbit.ai/"><img src="../sponsors/oss/coderabbit.svg" alt="CodeRabbit" width="40" height="40"></a><br>
+      <a href="https://www.coderabbit.ai/"><strong>CodeRabbit</strong></a><br>
+      <sub>KI-PR-Reviews</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://snyk.io/"><img src="../sponsors/oss/snyk.svg" alt="Snyk" width="40" height="40"></a><br>
+      <a href="https://snyk.io/"><strong>Snyk</strong></a><br>
+      <sub>CI-Sicherheit</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://about.codecov.io/"><img src="../sponsors/oss/codecov.svg" alt="Codecov" width="40" height="40"></a><br>
+      <a href="https://about.codecov.io/"><strong>Codecov</strong></a><br>
+      <sub>Testabdeckung</sub>
+    </td>
+    <td align="center" width="166">
+      <a href="https://github.com/features/copilot"><img src="../sponsors/oss/githubcopilot.svg" alt="GitHub Copilot" width="40" height="40"></a><br>
+      <a href="https://github.com/features/copilot"><strong>GitHub Copilot</strong></a><br>
+      <sub>OSS-Maintainer-KI</sub>
+    </td>
+  </tr>
+</table>
 
-1. [Empfehlungslink des Autors](https://www.aliyun.com/benefit?userCode=qmyj6jch): registrieren oder Angebot einlösen.
-2. [Bailian-Konsole](https://bailian.console.aliyun.com/): API-Key erstellen.
+---
 
 ## FAQ
 

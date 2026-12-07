@@ -49,8 +49,8 @@ def _mask_captions(graph, band):
 
 def _needs_translation(language, hook, entries):
     """Skip the model call when the hook and captions are already in the target language."""
-    from backend.services.studio.packaging import CJK, KANA, foreign_for, source_language
-    if language not in ('zh', 'en', 'ja'):
+    from backend.services.studio.packaging import ARABIC_SCRIPT, CJK, KANA, LATIN, foreign_for, source_language
+    if language not in ('zh', 'en', 'ja', 'fa'):
         return True
     if entries and source_language([e.get('text', '') for e in entries]) != language:
         return True
@@ -61,6 +61,10 @@ def _needs_translation(language, hook, entries):
             return True
         if language == 'ja' and not (CJK.search(hook) or KANA.search(hook)):
             return True
+        if language == 'fa':
+            arabic_count = len(ARABIC_SCRIPT.findall(hook))
+            if not arabic_count or len(LATIN.findall(hook)) >= arabic_count:
+                return True
     return False
 
 
@@ -151,6 +155,31 @@ def _translate_hook_and_cues(language, hook, entries, warnings):
     if missing > 0:
         warnings.append('部分字幕未能翻译，已保留原文')
     return _apply_cue_translation(hook, entries, title, aligned)
+
+
+def _translate_unedited_packaging_cues(draft: Draft, warnings: list[str]) -> Draft:
+    """Translate untouched source-language cues in editor-scaffolded packaging while keeping user edits."""
+    pack = draft.packaging
+    if not (pack and pack.captions_enabled and pack.cues and pack.audience_language != pack.source_language):
+        return draft
+    target = pack.audience_language
+    if target not in ('zh', 'en', 'ja', 'fa'):
+        return draft
+    unedited_indices = [
+        idx for idx, cue in enumerate(pack.cues)
+        if cue.original and cue.text == cue.original and _needs_translation(target, '', [{'text': cue.text}])
+    ]
+    if not unedited_indices:
+        return draft
+    pending = [{'text': pack.cues[idx].text} for idx in unedited_indices]
+    _translate_hook_and_cues(target, '', pending, warnings)
+    updated_cues = [cue.model_dump() for cue in pack.cues]
+    for pos, idx in enumerate(unedited_indices):
+        translated = str(pending[pos].get('text') or '').strip()
+        if translated:
+            updated_cues[idx]['text'] = translated[:600]
+    from backend.services.studio.models import Packaging
+    return draft.model_copy(update={'packaging': Packaging.model_validate({**pack.model_dump(), 'cues': updated_cues})})
 
 
 def recover_empty_packaging(project_id, draft: Draft, warnings: list[str]) -> Draft:
@@ -321,6 +350,7 @@ def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_out
     w, h = int(w) // 2 * 2, int(h) // 2 * 2
     warnings = []
     draft = recover_empty_packaging(project_id, draft, warnings)
+    draft = _translate_unedited_packaging_cues(draft, warnings)
     keep_audio = draft.original_audio and audio.has_audio(video)
     if draft.original_audio and not keep_audio:
         warnings.append('原素材没有音轨，本次导出无声')
@@ -428,13 +458,16 @@ def _encode_draft(
     back_overlay_path = None
     overlay_grade = ''
     overlay_spec = None
+    overlay_root = None
     overlay_job = None
     effective_cp_overrides = draft.creator_pack
     if template_registry.is_html_template(html_template):
         from backend.services.studio import packaging_html
-        from backend.services.studio.templates.registry import TemplateRegistryError, get
+        from backend.services.studio.templates.registry import TemplateRegistryError, get_loaded
         try:
-            overlay_spec = get(html_template)
+            loaded_overlay = get_loaded(html_template)
+            overlay_spec = loaded_overlay.spec
+            overlay_root = loaded_overlay.root
             if packaging_html.templates_requested(features) and not _canvas_matches_frame(overlay_spec, w, h):
                 overlay_spec = None
                 overlay_job = packaging_html.OverlayJob(
@@ -456,7 +489,7 @@ def _encode_draft(
                 if overlay_spec and overlay_spec.base.creator_pack is not None:
                     from backend.services.studio import creator_pack as cp_mod
                     cp_spec = overlay_spec.base.creator_pack
-                    pack = cp_mod.load_pack(template_registry.resolve_dir(html_template))
+                    pack = cp_mod.load_pack(overlay_root or template_registry.resolve_dir(html_template))
                     clip_start = min((s.start for s in draft.scenes), default=0.0)
                     clip_end = max((s.end for s in draft.scenes), default=0.0)
                     effective_cp_overrides = cp_mod.resolve_auto_camera_overrides(
@@ -542,11 +575,18 @@ def _encode_draft(
                         camera_video = None
                         if scene_overlay:
                             from backend.services.studio import packaging_html, packaging_render
+                            pack = None
                             if overlay_spec and overlay_spec.base.creator_pack is not None:
                                 from backend.services.studio import creator_pack as cp_mod
+                                from backend.services.studio.templates.registry import TemplateRegistryError
                                 ov = effective_cp_overrides if isinstance(effective_cp_overrides, dict) else {}
                                 cp_spec = overlay_spec.base.creator_pack
-                                pack = cp_mod.load_pack(template_registry.resolve_dir(html_template))
+                                try:
+                                    pack_root = overlay_root if (overlay_root and overlay_root.is_dir()) else template_registry.resolve_dir(html_template)
+                                    pack = cp_mod.load_pack(pack_root)
+                                except (TemplateRegistryError, OSError):
+                                    pack = None
+                            if pack is not None:
                                 cam_mode = str(ov.get('camera_mode') or 'none')
                                 raw_cam_path = ov.get('camera_path')
                                 if cam_mode == 'separate' and isinstance(raw_cam_path, str) and raw_cam_path.strip():

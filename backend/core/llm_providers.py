@@ -610,7 +610,7 @@ def _ollama_thinking_chat_kwargs(base_url: Optional[str], request: Dict[str, Any
         return request
     raw_model = (request.get("model") or "").strip().lower()
     bare_model = raw_model.rsplit("/", 1)[-1]
-    if not bare_model.startswith(("qwen3", "gemma4")):
+    if not bare_model.startswith(("qwen3", "gemma4", "deepseek-r1", "qwq")):
         return request
     if thinking_param_rejected(base_url, bare_model):
         return request
@@ -889,10 +889,27 @@ class OpenAIProvider(LLMProvider):
                     if not consume_chunk_call():
                         raise
                     effective_payload = retry_payload
-                    response = create_openai_chat(
-                        client, effective_payload,
-                        _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
-                        lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    try:
+                        response = create_openai_chat(
+                            client, effective_payload,
+                            _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                            lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    except Exception as retry_err:
+                        if (
+                            stripped_thinking
+                            and is_local_url(self.base_url)
+                            and getattr(retry_err, "status_code", None) == 400
+                            and effective_payload.get("stream") is True
+                            and consume_chunk_call()
+                        ):
+                            logger.info("本地接口移除思考参数后仍返回 400，改用非流式重试一次 (%s)", sanitize_model(model))
+                            effective_payload = {**effective_payload, "stream": False}
+                            response = create_openai_chat(
+                                client, effective_payload,
+                                _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                                lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                        else:
+                            raise
                     if stripped_thinking:
                         record_thinking_param_rejection(self.base_url, model)
             collected = collect_sdk(response)
@@ -1011,6 +1028,23 @@ _GEMINI_3X_SECONDARY_FALLBACK = "gemini-3.7-flash"
 _GEMINI_3X_LITE_FALLBACK = "gemini-3.5-flash-lite"
 
 
+def gemini_low_thinking_kwargs(model: str) -> dict[str, Any]:
+    """Low-latency thinkingConfig hints for official Gemini models (2.5 uses budget=0; 3.x/4.x use level=LOW)."""
+    bare = (model or "").removeprefix("models/").strip().lower()
+    if bare.startswith("gemini-2.5-flash"):
+        return {"thinking_budget": 0}
+    if bare.startswith(("gemini-3.", "gemini-3-", "gemini-4.", "gemini-4-")):
+        return {"thinking_level": "LOW"}
+    return {}
+
+
+def _is_gemini_thinking_400(response: Any) -> bool:
+    if getattr(response, "status_code", None) != 400:
+        return False
+    text = (getattr(response, "text", "") or "").lower()
+    return any(tok in text for tok in ("thinking", "thinkingconfig", "thinkinglevel", "thinkingbudget"))
+
+
 def gemini_fallback_candidates(
     model: str,
     status: int | None,
@@ -1022,8 +1056,12 @@ def gemini_fallback_candidates(
     if not bare.startswith("gemini-"):
         return ()
     if status == 404:
+        if bare.startswith(("gemini-4.", "gemini-4-")):
+            pool = (_GEMINI_3X_PRIMARY_FALLBACK, _GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK)
+            return tuple(c for c in pool if c != bare)[:3]
         if bare in _GEMINI_RETIRED_PRESET_MODELS or bare.startswith(("gemini-3.", "gemini-3-")):
-            pool = (_GEMINI_FALLBACK_MODEL, _GEMINI_3X_LITE_FALLBACK, _GEMINI_LITE_FALLBACK_MODEL)
+            # Gemini 2.5 retired for new keys on 2026-12-01; stay on active 3.x Flash tiers first.
+            pool = (_GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_PRIMARY_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK)
             return tuple(c for c in pool if c != bare)[:2]
         if bare.startswith("gemini-2.5-"):
             # Google retired Gemini 2.5 for new keys on 2026-12-01; fall back across 3.x Flash tiers
@@ -1073,7 +1111,7 @@ class GeminiProvider(LLMProvider):
             from backend.core.job_budget import clip_job_active, clip_job_read_timeout
             from backend.core.llm_stream import budget_watch
 
-            def _send(target_model: str):
+            def _send(target_model: str, *, allow_thinking_hint: bool = True):
                 payload = {
                     'model': target_model,
                     'messages': [{'role': 'user', 'content': full_input}],
@@ -1083,11 +1121,16 @@ class GeminiProvider(LLMProvider):
                     'max_completion_tokens': kwargs.get('max_completion_tokens'),
                     'response_format': kwargs.get('response_format'),
                 }
-                bare = target_model.removeprefix('models/').lower()
-                if clip_job_active() and bare.startswith('gemini-2.5-flash') and 'thinking_budget' not in kwargs:
-                    payload['thinking_budget'] = 0
-                elif kwargs.get('thinking_budget') is not None:
+                added_thinking_hint = False
+                if kwargs.get('thinking_budget') is not None:
                     payload['thinking_budget'] = kwargs['thinking_budget']
+                elif kwargs.get('thinking_level') is not None:
+                    payload['thinking_level'] = kwargs['thinking_level']
+                elif allow_thinking_hint and clip_job_active():
+                    hint = gemini_low_thinking_kwargs(target_model)
+                    if hint:
+                        payload.update(hint)
+                        added_thinking_hint = True
                 url, headers, body = gemini_transport.request(self.base_url, self.api_key, payload)
                 timeout = clip_job_read_timeout(LLM_READ_TIMEOUT_SEC)
                 req_timeout = (min(LLM_CONNECT_TIMEOUT_SEC, timeout), timeout)
@@ -1108,6 +1151,10 @@ class GeminiProvider(LLMProvider):
 
                 try:
                     return _read_post(requests.post)
+                except requests.HTTPError as http_exc:
+                    if added_thinking_hint and _is_gemini_thinking_400(getattr(http_exc, 'response', None)):
+                        return _send(target_model, allow_thinking_hint=False)
+                    raise
                 except requests.exceptions.RequestException as first_exc:
                     if not _should_retry_direct_without_proxy(first_exc, self.base_url):
                         raise
@@ -1116,6 +1163,10 @@ class GeminiProvider(LLMProvider):
                         direct_session.trust_env = False
                         try:
                             return _read_post(direct_session.post)
+                        except requests.HTTPError as direct_http_exc:
+                            if added_thinking_hint and _is_gemini_thinking_400(getattr(direct_http_exc, 'response', None)):
+                                return _send(target_model, allow_thinking_hint=False)
+                            raise
                         except requests.exceptions.RequestException:
                             raise first_exc from None
 
