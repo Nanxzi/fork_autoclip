@@ -1,9 +1,15 @@
 """Unified creative workspace. Legacy projects are adapted, never overwritten."""
 import asyncio
+import hashlib
+import logging
+import os
+import shutil
+import sqlite3
 import subprocess
 import threading
 import json
 import uuid
+import aiofiles
 from pathlib import Path
 from typing import Optional, Literal
 from urllib.parse import urlparse
@@ -23,11 +29,13 @@ from backend.models.clip import Clip
 from backend.services.project_service import ProjectService
 from backend.services.cover_brief import Options as CoverOptions
 from backend.services.platform_strategy import list_platform_strategies
-from backend.services.studio import store, jobs, intelligence
+from backend.services.studio import store, jobs, intelligence, import_queue
 from backend.services.studio.import_receipts import idempotent_import
 from backend.services.studio.models import Draft, CreateDraft, DuplicateDraft, ExportDraftRequest, RewriteRequest, Preferences, Language, Scene, ImportOptions, ConfirmPlan, AppendPlatformsRequest, PostCopy
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+QUEUE_SUBTITLE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def project_or_404(project_id: str, db: Session):
@@ -97,12 +105,13 @@ def title_preset_thumbnail(style: Literal['comic', 'neon', 'arena', 'editorial',
     return Response(call(thumbnail, style, v), media_type='image/png', headers={'Cache-Control':'public, max-age=86400'})
 
 @router.get('/readiness')
-def import_readiness():
+def import_readiness(request: Request):
     from backend.core import hardware_profile
     from backend.services.studio import readiness
     return {
         **readiness.report(),
         'batch_import_receipts': True,
+        'persistent_batch_import': True,
         'hardware': hardware_profile.detect(),
     }
 
@@ -112,6 +121,215 @@ class InspectUrlBody(BaseModel):
     url: str = Field(min_length=8, max_length=2000)
     browser: Optional[Literal['chrome', 'edge', 'firefox', 'safari']] = None
     analysis_mode: Optional[Literal['auto', 'subtitle', 'visual']] = None
+
+
+class DurableQueueItemInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str = Field(min_length=1, max_length=128, pattern=r'^[a-z0-9_-]+$')
+    name: str = Field(min_length=1, max_length=255)
+    extension: str = Field(min_length=2, max_length=10)
+    size: Optional[int] = Field(default=None, gt=0)
+    duration: Optional[float] = Field(default=None, ge=0)
+    source_window: Literal['review', 'first', 'full'] = 'review'
+
+
+class DurableQueueBatchInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    batch_key: str = Field(min_length=1, max_length=128, pattern=r'^[A-Za-z0-9_-]+$')
+    name: str = Field(min_length=1, max_length=200)
+    options: ImportOptions
+    features: dict[str, object] = Field(default_factory=dict)
+    items: list[DurableQueueItemInput] = Field(min_length=1)
+    start_immediately: bool = False
+
+
+class DurableQueuePatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    source_window: Optional[Literal['review', 'first', 'full']] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+
+
+class DurableQueueControl(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['start', 'pause', 'recover']
+
+
+def _queue_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except import_queue.QueueConflict as error:
+        raise HTTPException(409, {'code': error.code, 'message': str(error)}) from None
+    except import_queue.QueueInvalid as error:
+        raise HTTPException(422, {'code': error.code, 'message': str(error)}) from None
+    except import_queue.QueueCorrupt as error:
+        raise HTTPException(503, {'code': error.code, 'message': str(error)}) from None
+    except import_queue.QueueUnavailable as error:
+        raise HTTPException(503, {'code': error.code, 'message': str(error)}) from None
+    except (OSError, sqlite3.Error) as error:
+        logger.warning("Studio import queue I/O failed (%s)", type(error).__name__)
+        raise HTTPException(503, {
+            'code': 'queue_io_failed',
+            'message': '批量队列无法读写；已有文件已保留',
+        }) from None
+
+
+@router.get('/import-queue')
+def get_import_queue():
+    return _queue_call(import_queue.read_queue)
+
+
+@router.post('/import-queue/batches')
+def create_import_queue_batch(body: DurableQueueBatchInput):
+    if body.start_immediately:
+        _queue_call(import_queue.ensure_coordinator)
+    options = body.options.model_copy(update={'auto_start': True, 'source_window': None})
+    return _queue_call(
+        import_queue.create_batch,
+        batch_key=body.batch_key,
+        name=body.name,
+        options=options.model_dump(),
+        features=body.features,
+        items=[item.model_dump() for item in body.items],
+        start_immediately=body.start_immediately,
+    )
+
+
+@router.put('/import-queue/items/{item_id}/source')
+async def upload_import_queue_source(
+    item_id: str,
+    video: UploadFile = File(...),
+    subtitle: Optional[UploadFile] = File(None),
+):
+    try:
+        item = _queue_call(import_queue.get_item, item_id)
+        extension = Path(video.filename or '').suffix.lower()
+        if extension != item['extension'] or extension not in ('.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.flv', '.ts', '.mts', '.m2ts', '.mpg', '.mpeg', '.wmv'):
+            raise HTTPException(422, '视频格式与队列条目不一致')
+        subtitle_bytes = None
+        if subtitle is not None:
+            if Path(subtitle.filename or '').suffix.lower() != '.srt':
+                raise HTTPException(422, '字幕文件仅支持 SRT')
+            declared_subtitle_size = getattr(subtitle, 'size', None)
+            if isinstance(declared_subtitle_size, int) and declared_subtitle_size > QUEUE_SUBTITLE_MAX_BYTES:
+                raise HTTPException(422, '字幕文件为空或超过 2 MB')
+            subtitle_bytes = await subtitle.read(QUEUE_SUBTITLE_MAX_BYTES + 1)
+            if not subtitle_bytes or len(subtitle_bytes) > QUEUE_SUBTITLE_MAX_BYTES:
+                raise HTTPException(422, '字幕文件为空或超过 2 MB')
+        directory = import_queue.item_directory(item_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        disk = await run_in_threadpool(shutil.disk_usage, directory)
+        actual_size = getattr(video, 'size', None)
+        expected_size = item.get('expected_size')
+        known_size = max(
+            int(actual_size) if isinstance(actual_size, int) and actual_size > 0 else 0,
+            int(expected_size) if isinstance(expected_size, int) and expected_size > 0 else 0,
+        )
+        disk_reserve = 2 * 1024 ** 3
+        reserve = known_size + disk_reserve
+        if disk.free < reserve:
+            raise HTTPException(507, {
+                'code': 'queue_disk_low',
+                'message': '磁盘空间不足，无法安全保存这份队列素材',
+            })
+        available_for_upload = max(0, disk.free - disk_reserve)
+        temporary = directory / f'.upload-{uuid.uuid4().hex}{extension}'
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            async with aiofiles.open(temporary, 'wb') as target:
+                while chunk := await video.read(1024 * 1024):
+                    if size + len(chunk) > available_for_upload:
+                        raise HTTPException(507, {
+                            'code': 'queue_disk_low',
+                            'message': '磁盘空间不足，无法安全保存这份队列素材',
+                        })
+                    size += len(chunk)
+                    digest.update(chunk)
+                    await target.write(chunk)
+                await target.flush()
+                descriptor = await run_in_threadpool(target.fileno)
+                await run_in_threadpool(os.fsync, descriptor)
+            if not size:
+                raise HTTPException(422, '视频文件为空，请重新选择')
+            disk_after = await run_in_threadpool(shutil.disk_usage, directory)
+            if disk_after.free < disk_reserve:
+                raise HTTPException(507, {
+                    'code': 'queue_disk_low',
+                    'message': '磁盘空间不足，无法安全保存这份队列素材',
+                })
+            queued = _queue_call(
+                import_queue.commit_source,
+                item_id,
+                temporary,
+                extension,
+                size,
+                digest.hexdigest(),
+                subtitle_bytes,
+                expected_batch_id=item['batch_id'],
+            )
+            return {'item': import_queue.public_item(queued)}
+        finally:
+            temporary.unlink(missing_ok=True)
+    finally:
+        await video.close()
+        if subtitle is not None:
+            await subtitle.close()
+
+
+@router.patch('/import-queue/items/{item_id}')
+def patch_import_queue_item(item_id: str, body: DurableQueuePatch):
+    item = _queue_call(
+        import_queue.patch_item,
+        item_id,
+        source_window=body.source_window,
+        name=body.name,
+    )
+    return {'item': import_queue.public_item(item)}
+
+
+@router.put('/import-queue/items/{item_id}/subtitle')
+async def upload_import_queue_subtitle(
+    item_id: str,
+    subtitle: UploadFile = File(...),
+):
+    try:
+        if Path(subtitle.filename or '').suffix.lower() != '.srt':
+            raise HTTPException(422, '字幕文件仅支持 SRT')
+        item = _queue_call(import_queue.get_item, item_id)
+        payload = await subtitle.read(QUEUE_SUBTITLE_MAX_BYTES + 1)
+        if not payload or len(payload) > QUEUE_SUBTITLE_MAX_BYTES:
+            raise HTTPException(422, '字幕文件为空或超过 2 MB')
+        queued = _queue_call(
+            import_queue.commit_subtitle,
+            item_id,
+            payload,
+            expected_batch_id=item['batch_id'],
+        )
+        return {'item': import_queue.public_item(queued)}
+    finally:
+        await subtitle.close()
+
+
+@router.post('/import-queue/control')
+def control_import_queue(body: DurableQueueControl):
+    return _queue_call(import_queue.control, body.action, ensure_worker=True)
+
+
+@router.post('/import-queue/items/{item_id}/retry')
+def retry_import_queue_item(item_id: str):
+    item = _queue_call(import_queue.retry_item, item_id)
+    return {'item': import_queue.public_item(item)}
+
+
+@router.delete('/import-queue/items/{item_id}')
+def delete_import_queue_item(item_id: str):
+    _queue_call(import_queue.delete_item, item_id)
+    return {'deleted': item_id}
+
+
+@router.delete('/import-queue/terminal')
+def clear_import_queue_terminal():
+    return {'deleted': _queue_call(import_queue.clear_terminal)}
 
 
 # Same-URL inspect shares one threadpool job so rapid paste does not stack workers.
@@ -781,13 +999,13 @@ def template_preview_asset(template_id: str, filename: str):
 @router.get('/{project_id}')
 def workspace(project_id: str, db: Session = Depends(get_db)):
     project = project_or_404(project_id, db)
-    from backend.services.studio import attempts
+    from backend.services.studio import attempts, legacy_migration
     from backend.services.studio import pipeline_resume, publishing
-    data = attempts.public_workspace(call(store.recover, project_id))
+    data = attempts.public_workspace(call(legacy_migration.ensure_legacy_migrated, project_id, db))
     resume_point = pipeline_resume.resume_point_for_project(project_id)
     config = project.processing_config or {}
     origin = 'obs' if config.get('import_source') == 'obs' else 'sample' if config.get('example') else 'user'
-    return {**data, 'resume_point': resume_point, 'material_origin': origin, 'import_source': config.get('import_source'), 'example_version': config.get('example_version'), 'jobs': [publishing.public_job(project_id, j) for j in data['jobs']]}
+    return {**data, 'resume_point': resume_point, 'material_origin': origin, 'import_source': config.get('import_source'), 'example_version': config.get('example_version'), 'jobs': publishing.public_jobs(project_id, data['jobs'])}
 
 @router.get('/{project_id}/source-preview')
 def source_preview_status(project_id: str, db: Session = Depends(get_db)):
@@ -796,10 +1014,10 @@ def source_preview_status(project_id: str, db: Session = Depends(get_db)):
     return call(preview.status, project_id)
 
 @router.post('/{project_id}/source-preview')
-def prepare_source_preview(project_id: str, db: Session = Depends(get_db)):
+def prepare_source_preview(project_id: str, automatic: bool = False, db: Session = Depends(get_db)):
     project_or_404(project_id, db)
     from backend.services.studio import preview
-    return call(preview.start, project_id)
+    return call(preview.start, project_id, automatic=automatic)
 
 @router.get('/{project_id}/source-preview/video')
 def source_preview_video(project_id: str, db: Session = Depends(get_db)):
@@ -1293,25 +1511,35 @@ def hook_variants(project_id: str, body: Draft, db: Session = Depends(get_db)):
 @router.get('/{project_id}/subtitles')
 def subtitles(project_id: str, db: Session = Depends(get_db), draft_id: Optional[str] = None,
               width: int = Query(1080, ge=1, le=32768), height: int = Query(1920, ge=1, le=32768),
-              style: Literal['clean', 'box', 'bold', 'accent'] = 'clean'):
+              style: Literal['clean', 'box', 'bold', 'accent'] = 'clean',
+              line_limit: int | None = Query(None, ge=1, le=24)):
     """Preview readable pages on the source clock, including saved translated captions."""
     from backend.pipeline.quality import to_seconds
     from backend.services.publish_export import _load_srt_entries, subtitle_line_limit
-    from backend.services.studio.caption_layout import timed_screens
+    from backend.services.studio.caption_layout import source_caption_pages, source_captions_with_edits
+    from backend.services.studio.models import PackagingCue
     project_or_404(project_id, db)
     package = None
     if draft_id:
         draft = next((d for d in store.read(project_id)['drafts'] if d['id'] == draft_id), None)
         package = (draft or {}).get('packaging')
-    if package and package.get('cues'):
+    stored_limit = (package or {}).get('source_cue_line_limit')
+    limit = stored_limit or line_limit or subtitle_line_limit(width, height, style)
+    if package and package.get('cues') and not stored_limit:
         rows = [(c['start'], c['end'], c['text']) for c in package['cues']]
     else:
         rows = [(to_seconds(e['start_time']), to_seconds(e['end_time']), e.get('text') or '')
                 for e in _load_srt_entries(project_id)]
-    limit = subtitle_line_limit(width, height, style)
-    return {'cues': [{'start': a, 'end': b, 'text': page.replace('\\N', '\n')}
-                     for start, end, text in rows if end > start
-                     for a, b, page, _ in timed_screens(text, start, end, limit)]}
+    pages = (
+        ((cue.start, cue.end, cue.text, cue.source_page_id) for cue in source_captions_with_edits(
+            rows, stored_limit, [PackagingCue.model_validate(c) for c in package['cues']],
+        ))
+        if stored_limit and package else source_caption_pages(rows, limit)
+    )
+    return {'cues': [
+        {'start': start, 'end': end, 'text': text, **({'source_page_id': page_id} if page_id else {})}
+        for start, end, text, page_id in pages
+    ], 'line_limit': limit}
 
 
 @router.get('/framing/status')
@@ -1501,7 +1729,7 @@ def export_nle(project_id: str, draft_id: str, body: ExportNleRequest, db: Sessi
     probe_info = _probe(video)
 
     fallback_cues: list[tuple[float, float, str]] = []
-    if not (draft.packaging and draft.packaging.cues):
+    if not draft.packaging or not draft.packaging.cues or draft.packaging.source_cue_line_limit:
         try:
             for entry in _load_srt_entries(project_id):
                 start = to_seconds(entry.get('start_time'))

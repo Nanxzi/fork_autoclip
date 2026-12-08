@@ -173,6 +173,85 @@ class _Scene:
         self.lines.append(f'Dialogue: {layer},{_ts(s - self.offset)},{_ts(e - self.offset)},{style},,0,0,0,,{text}')
 
 
+def _norm_token(text: str) -> str:
+    return ''.join(re.findall(r'[^\W_]+', text or '')).casefold()
+
+
+def _cue_word_timing(cue_text: str, start: float, end: float, word_timing) -> list[dict] | None:
+    """Return ASR word timings aligned to ``cue_text`` within ``[start, end]``, or None if unavailable/mismatched."""
+    if not word_timing:
+        return None
+    segments = word_timing.get('segments') if isinstance(word_timing, dict) else word_timing
+    if not isinstance(segments, list) or not segments:
+        return None
+    raw_words: list[dict] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        if isinstance(seg.get('words'), list):
+            seg_start = float(seg.get('start', 0.0))
+            seg_end = float(seg.get('end', 0.0))
+            if seg_end <= start - 0.05 or seg_start >= end + 0.05:
+                continue
+            for item in seg['words']:
+                if not isinstance(item, dict) or not str(item.get('text') or '').strip():
+                    continue
+                w0, w1 = float(item.get('start', 0.0)), float(item.get('end', 0.0))
+                if w1 > start - 0.05 and w0 < end + 0.05:
+                    raw_words.append(item)
+        elif str(seg.get('text') or '').strip() and 'start' in seg and 'end' in seg:
+            w0, w1 = float(seg['start']), float(seg['end'])
+            if w1 > start - 0.05 and w0 < end + 0.05:
+                raw_words.append(seg)
+    if not raw_words:
+        return None
+
+    cue_tokens = cue_text.split()
+    if not cue_tokens:
+        return None
+    cue_norms = [_norm_token(tok) for tok in cue_tokens]
+
+    def _merge_subwords(items: list[dict]) -> list[dict]:
+        merged: list[dict] = []
+        for item in items:
+            raw = str(item.get('text') or '')
+            if not raw.strip():
+                continue
+            w0, w1 = float(item['start']), float(item['end'])
+            if merged and not raw[0].isspace():
+                merged[-1] = {
+                    'text': merged[-1]['text'] + raw,
+                    'start': merged[-1]['start'],
+                    'end': max(merged[-1]['end'], w1),
+                }
+            else:
+                merged.append({'text': raw.strip(), 'start': w0, 'end': w1})
+        return merged
+
+    def _find_match(candidates: list[dict]) -> list[dict] | None:
+        n = len(cue_norms)
+        if len(candidates) < n:
+            return None
+        cand_norms = [_norm_token(str(item.get('text') or '')) for item in candidates]
+        for idx in range(len(candidates) - n + 1):
+            if cand_norms[idx:idx + n] == cue_norms:
+                matched = []
+                last = start
+                for tok, item in zip(cue_tokens, candidates[idx:idx + n]):
+                    w0 = min(max(float(item['start']), last), end)
+                    w1 = min(max(float(item['end']), w0), end)
+                    if w1 <= w0:
+                        w1 = min(w0 + 0.01, end)
+                    if w1 <= w0:
+                        return None
+                    matched.append({'text': tok, 'start': w0, 'end': w1})
+                    last = w1
+                return matched
+        return None
+
+    return _find_match(raw_words) or _find_match(_merge_subwords(raw_words))
+
+
 def _words(cue_text: str, start: float, end: float, timed: list[dict] | None):
     """(start, end, word) on the cue's own clock; ASR word times when present, else by length."""
     if timed:
@@ -217,7 +296,7 @@ def _nameplate(scene: _Scene, at: float, name: str, role: str, y: int, *, scale:
         scene.add(5, at, end, 'PlateRole', slide(y + role_off, 80) + _esc(role), carry=False)
 
 
-def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing: dict | None = None, *, titles_only: bool = False, layout: str | None = None, width: int = W, height: int = H) -> str:
+def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing: dict | list[dict] | None = None, *, titles_only: bool = False, layout: str | None = None, width: int = W, height: int = H, strip_caption_punctuation: bool = False) -> str:
     """ASS document for scene `index`; times are relative to that scene's start.
 
     Every caption screen is at most two lines (see caption_layout). Styles only change looks and
@@ -227,6 +306,7 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
     `titles_only` is that empty title layer with the caption rows left out.
     """
     from backend.services.studio.caption_layout import display_text, strip_speaker_prefix, timed_screens, width as text_width
+    from backend.services.studio.caption_text import strip_timed_ending, without_ending_punctuation
     rows = timeline(scenes)
     offset = rows[index][2]
     length = rows[index][1] - rows[index][0]
@@ -257,6 +337,9 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
             continue
         spoken = display_text(cue.text)
         original_line = display_text(cue.original)
+        same_language_source = packaging.source_cue_line_limit and packaging.source_language == packaging.audience_language
+        if interview and (original_line == spoken or same_language_source):
+            original_line = ''
         if interview and packaging.audience_language == 'zh' and not packaging.speaker_prefix:
             spoken = strip_speaker_prefix(spoken, cue.speaker)
         if not spoken and not original_line:
@@ -282,6 +365,9 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
                     anchor, y = ('\\an8', WIN_Y + WIN_H + 30) if packaging.burned_captions else ('\\an2', WIN_Y + WIN_H - 22)
                     orig_y = WIN_Y + WIN_H + 34
             for s, e, text, original in timed_screens(spoken, start, end, _limit(size, usable_w), original_line, _limit(orig_size, usable_w)):
+                if strip_caption_punctuation:
+                    text = without_ending_punctuation(text)
+                    original = without_ending_punctuation(original)
                 body = _esc_lines(text)
                 if style == 'spotlight':
                     body = _emphasize(body, tag_texts, accent)
@@ -293,7 +379,8 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
                     add_caption(1, s, e, 'Original', f'{{\\an8\\pos({cx},{orig_y})\\fad(60,60)}}{_esc_lines(original)}')
             continue
         highlights = {h.text.lower() for h in packaging.highlights if cue.start <= h.at < cue.end}
-        if style == 'boxed' or packaging.audience_language in ('zh', 'ja', 'fa'):
+        non_karaoke_langs = ('zh', 'ja', 'fa', 'ar', 'hi', 'th')
+        if style == 'boxed' or packaging.audience_language in non_karaoke_langs:
             if non_portrait:
                 caption_style, base_size = {'boxed': ('CaptionBox', 50), 'cinematic': ('Cine', 56)}.get(style, ('Words', 64))
                 size = max(12, round(base_size * scale))
@@ -302,14 +389,15 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
                 caption_style, size = {'boxed': ('CaptionBox', 58), 'cinematic': ('Cine', 64)}.get(style, ('Words', 82))
                 y = 1420
             for s, e, text, _ in timed_screens(spoken, start, end, _limit(size, usable_w) / 0.95):
-                body = _esc_lines(text)
-                if packaging.audience_language in ('zh', 'ja', 'fa'):
+                body = _esc_lines(without_ending_punctuation(text) if strip_caption_punctuation else text)
+                if packaging.audience_language in non_karaoke_langs:
                     body = _emphasize(body, list(highlights), accent)
                 for word in highlights:
                     body = re.sub(rf'(?i)\b({re.escape(_esc(word))})\b', lambda m: f'{{\\c{accent}}}{m.group(1)}{{\\c{WHITE}}}', body, count=1)
                 add_caption(2, s, e, caption_style, f'{{\\an2\\pos({cx},{y})\\fad(90,90)}}{body}')
             continue
-        words = _words(spoken, start, end, None)
+        timed = _cue_word_timing(spoken, start, end, word_timing)
+        words = _words(spoken, start, end, timed)
         if style == 'cinematic':
             # One calm line of 2–5 words at a time; single-word flashes read as jittery.
             phrases = _chunks(words, max_words=5, max_chars=26)
@@ -318,7 +406,8 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
             for n, phrase in enumerate(phrases):
                 p0 = phrase[0][0]
                 p1 = phrases[n + 1][0][0] if n + 1 < len(phrases) else phrase[-1][1] + .1
-                text = _esc(' '.join(token for _, _, token in phrase))
+                text = ' '.join(token for _, _, token in phrase)
+                text = _esc(without_ending_punctuation(text) if strip_caption_punctuation else text)
                 size = min(cine_cap, int(usable_w / max(text_width(text), 1)))
                 add_caption(1, p0, max(p1, p0 + .4), 'CineGlow', f'{{\\an2\\fs{size}\\pos({cx},{cine_y})\\blur8\\alpha&H70&\\fad(160,120)}}{text}')
                 add_caption(2, p0, max(p1, p0 + .4), 'Cine', f'{{\\an2\\fs{size}\\pos({cx},{cine_y})\\fad(160,120)}}{text}')
@@ -328,9 +417,14 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
         for chunk in _chunks(words):
             chunk_end = chunk[-1][1] + .05
             size = min(words_cap, int(usable_w / max(text_width(' '.join(word[2] for word in chunk)), 1)))
+            display_chunk = [(token, t0, t1) for t0, t1, token in chunk]
+            if strip_caption_punctuation:
+                display_chunk = strip_timed_ending(display_chunk)
             for j, (w0, _, _) in enumerate(chunk):
                 parts = []
-                for k, (_, _, token) in enumerate(chunk):
+                for k, (token, _, _) in enumerate(display_chunk):
+                    if not token:
+                        continue
                     active = k == j or token.strip('.,?!;:').lower() in highlights
                     parts.append(f'{{\\c{accent}}}{_esc(token)}{{\\c{WHITE}}}' if active else _esc(token))
                 stop = chunk[j + 1][0] if j + 1 < len(chunk) else chunk_end
@@ -480,8 +574,11 @@ def picture_only(draft: Draft, scene: Scene, w: int, h: int) -> tuple[str, str]:
     from backend.services.studio.framing import layout_filter, on_cut_frames
     if draft.layout == 'crop':
         # The template outputs change crop on the cut frame itself; classic keeps its exact graph.
-        return layout_filter(on_cut_frames(scene), draft.crop_x, w, h), 'base'
-    chain = ';'.join(_layout_filters(draft.layout if draft.layout in ('blur', 'fit') else 'fit', w, h))
+        chain = layout_filter(on_cut_frames(scene), draft.crop_x, w, h)
+    else:
+        chain = ';'.join(_layout_filters(draft.layout if draft.layout in ('blur', 'fit') else 'fit', w, h))
+    if chain.endswith('[base]'):
+        chain = chain[:-6] + ',setpts=PTS-STARTPTS[base]'
     return chain, 'base'
 
 

@@ -253,21 +253,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _pack_zip(folder: Path, dest_zip: Path) -> tuple[str, int]:
+    from backend.services.studio.templates.cloner import pack_template_archive
+
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
-    files = sorted(
-        p for p in folder.rglob('*')
-        if p.is_file() and not any(part.startswith('.') or part == '__MACOSX' for part in p.relative_to(folder).parts)
-    )
-    with zipfile.ZipFile(dest_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in files:
-            arcname = f'{folder.name}/{path.relative_to(folder).as_posix()}'
-            zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(zi, path.read_bytes())
-    raw = dest_zip.read_bytes()
+    raw = pack_template_archive(folder)
     if len(raw) > MAX_ARCHIVE_BYTES:
         dest_zip.unlink(missing_ok=True)
         raise SystemExit(f'Packed archive exceeds {MAX_ARCHIVE_BYTES} bytes ({len(raw)})')
+    dest_zip.write_bytes(raw)
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 

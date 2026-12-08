@@ -150,8 +150,10 @@ def _escape_filter_path(p: Path) -> str:
     return "'" + option.replace("'", r"'\''") + "'"
 
 
-def slice_srt(entries: Sequence[Dict[str, Any]], start: float, end: float, line_limit: Optional[float] = None) -> str:
+def slice_srt(entries: Sequence[Dict[str, Any]], start: float, end: float, line_limit: Optional[float] = None, *, strip_caption_punctuation: bool = False) -> str:
     """SRT for [start, end); with `line_limit`, long rows become consecutive screens of ≤ 2 lines."""
+    from backend.services.studio.caption_text import without_ending_punctuation
+
     lines: List[str] = []
     idx = 1
     for e in entries:
@@ -177,6 +179,8 @@ def slice_srt(entries: Sequence[Dict[str, Any]], start: float, end: float, line_
             a, b = max(a, start) - start, min(b, end) - start
             if b <= a or round(b * 1000) <= round(a * 1000):
                 continue
+            if strip_caption_punctuation:
+                screen = without_ending_punctuation(screen)
             lines.append(f"{idx}\n{to_srt_time(a)} --> {to_srt_time(b)}\n{screen}\n")
             idx += 1
     return "\n".join(lines)
@@ -492,12 +496,3 @@ def get_export_job(job_id: str) -> Optional[Dict[str, Any]]:
         return dict(job) if job else None
 
 
-def export_many(project_id: str, clip_ids: Sequence[str], preset: str,
-                subtitles: bool = True, title_card: bool = True) -> List[Dict[str, Any]]:
-    out = []
-    for cid in clip_ids:
-        try:
-            out.append(export_clip(ExportRequest(project_id, cid, preset, subtitles, title_card)))
-        except Exception as e:  # noqa: BLE001
-            out.append({"ok": False, "clip_id": cid, "error": str(e)[:400]})
-    return out

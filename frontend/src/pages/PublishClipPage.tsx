@@ -1,4 +1,4 @@
-import { socialPublishObserved, socialPublishOutcome } from '../analytics/studio'
+import { socialPublishErrorCode, socialPublishObserved, socialPublishOutcome } from '../analytics/studio'
 import { workflow } from '../analytics/observer'
 import i18n, { t } from '../i18n'
 import { useTranslation } from 'react-i18next'
@@ -232,10 +232,10 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
   const applyOverview = useCallback((data: ConnectorsOverview, autoSelectPlatform?: string) => {
     overviewReqRef.current += 1
     setOverview(data)
-    const upCh = data.channels.upload_post
-    const biliCh = data.channels.bilibili
-    const bskyCh = data.channels.bluesky
-    const zCh = data.channels.zernio
+    const upCh = data?.channels?.upload_post
+    const biliCh = data?.channels?.bilibili
+    const bskyCh = data?.channels?.bluesky
+    const zCh = data?.channels?.zernio
     setConfigured(Boolean(upCh?.configured))
     setBiliConfigured(Boolean(biliCh?.configured))
     setBskyConfigured(Boolean(bskyCh?.configured))
@@ -532,9 +532,15 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
           })
           if (!observed.has(track.jobId)) {
             observed.add(track.jobId)
+            const publishOutcome = socialPublishOutcome(job.status, settled.scheduled, settled.results)
+            const publishErrorCode = (publishOutcome === 'error' || publishOutcome === 'partial')
+              && typeof socialPublishErrorCode === 'function'
+              ? socialPublishErrorCode(job, settled)
+              : undefined
             if (telemetryEnabled) socialPublishObserved(telemetryGeneration, {
               ...workflow.context(projectId, studioJobId || undefined), source_type: studioJobId ? 'studio' : 'legacy', gateway: track.kind,
-              outcome: socialPublishOutcome(job.status, settled.scheduled, settled.results),
+              outcome: publishOutcome,
+              ...(publishErrorCode ? { error_code: publishErrorCode } : {}),
             })
           }
         }

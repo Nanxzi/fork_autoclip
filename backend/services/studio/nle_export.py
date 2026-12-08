@@ -128,16 +128,20 @@ def _sec_to_us(sec: float) -> int:
     return max(0, int(round(max(0.0, sec) * 1_000_000)))
 
 
-def _format_edl_tc(sec: float, timebase: int) -> str:
+def _format_edl_frames(total_frames: int, timebase: int) -> str:
     tb = max(1, int(timebase))
-    total_frames = max(0, int(round(max(0.0, sec) * tb)))
-    frames = total_frames % tb
-    total_sec = total_frames // tb
+    total = max(0, int(total_frames))
+    frames = total % tb
+    total_sec = total // tb
     seconds = total_sec % 60
     total_min = total_sec // 60
     minutes = total_min % 60
     hours = total_min // 60
     return f'{hours:02d}:{minutes:02d}:{seconds:02d}:{frames:02d}'
+
+
+def _format_edl_tc(sec: float, spec: FrameRateSpec) -> str:
+    return _format_edl_frames(_sec_to_frames(sec, spec), spec.timebase)
 
 
 def _format_srt_tc(sec: float) -> str:
@@ -261,12 +265,19 @@ def build_nle_ir(
         else bool(draft.subtitles)
     )
     raw_cues: list[tuple[float, float, str]] = []
-    if draft.packaging and draft.packaging.cues:
+    if draft.packaging and draft.packaging.source_cue_line_limit:
+        from backend.services.studio.caption_layout import source_captions_with_edits
+        raw_cues = [
+            (cue.start, cue.end, cue.text) for cue in source_captions_with_edits(
+                fallback_cues, draft.packaging.source_cue_line_limit, draft.packaging.cues,
+            )
+        ]
+    elif draft.packaging and draft.packaging.cues:
         for c in draft.packaging.cues:
             txt = (c.text or '').strip()
             if txt and c.end > c.start:
                 raw_cues.append((float(c.start), float(c.end), txt))
-    else:
+    elif not (draft.packaging and draft.packaging.burned_captions):
         for s, e, txt in fallback_cues:
             cleaned = (txt or '').strip()
             if cleaned and e > s:
@@ -274,8 +285,11 @@ def build_nle_ir(
 
     clip_cues: list[NleCueItem] = []
     if subtitles_enabled and raw_cues:
+        from backend.services.studio.caption_text import without_ending_punctuation
         cue_idx = 1
         for src_s, src_e, txt in raw_cues:
+            if draft.strip_caption_punctuation:
+                txt = without_ending_punctuation(txt)
             for sc in scenes:
                 ov_s = max(src_s, sc.source_start)
                 ov_e = min(src_e, sc.source_end)
@@ -608,19 +622,27 @@ def render_fcpxml(ir: NleTimelineIR) -> str:
 
 def render_edl(ir: NleTimelineIR) -> str:
     """Render standard CMX 3600 EDL cut list (universal NLE interchange)."""
-    tb = ir.fps_spec.timebase
+    spec = ir.fps_spec
+    tb = spec.timebase
     mode = 'AA/V' if ir.original_audio else 'V   '
     lines = [
         f'TITLE: {ir.title[:64]}',
         'FCM: NON-DROP FRAME',
         '',
     ]
+    rec_cursor = 0
     for sc in ir.scenes:
         num = f'{sc.index + 1:03d}'
-        s_in = _format_edl_tc(sc.source_start, tb)
-        s_out = _format_edl_tc(sc.source_end, tb)
-        r_in = _format_edl_tc(sc.clip_start, tb)
-        r_out = _format_edl_tc(sc.clip_end, tb)
+        s_in_f = _sec_to_frames(sc.source_start, spec)
+        s_out_f = max(s_in_f + 1, _sec_to_frames(sc.source_end, spec))
+        span_f = s_out_f - s_in_f
+        r_in_f = rec_cursor
+        r_out_f = rec_cursor + span_f
+        rec_cursor = r_out_f
+        s_in = _format_edl_frames(s_in_f, tb)
+        s_out = _format_edl_frames(s_out_f, tb)
+        r_in = _format_edl_frames(r_in_f, tb)
+        r_out = _format_edl_frames(r_out_f, tb)
         lines.append(f'{num}  AX       {mode:<4s}  C        {s_in} {s_out} {r_in} {r_out}')
         lines.append(f'* FROM CLIP NAME: {ir.source_path.name}')
         lines.append(f'* COMMENT: {sc.label} (crop_x={sc.crop_x:.2f}, mode={sc.frame_mode})')

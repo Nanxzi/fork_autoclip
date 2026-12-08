@@ -44,7 +44,7 @@ def app_path(tmp_path, monkeypatch):
     from backend.services import simple_pipeline_adapter as adapter
     from backend.services import simple_progress
     from backend.services.studio import store
-    from backend.tasks import processing
+    from backend.pipeline import runner as processing
 
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
@@ -61,7 +61,6 @@ def app_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(processing, 'session_scope', scope)
     monkeypatch.setattr('backend.core.database.SessionLocal', sessions)
-    monkeypatch.setattr(processing, 'run_async_notification', lambda coro: coro.close())
     with sessions() as session:
         session.add(Project(id='p', name='long talk', status=ProjectStatus.PROCESSING))
         session.commit()

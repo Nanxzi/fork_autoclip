@@ -9,7 +9,8 @@ import { probeConfig } from './transcriptionRecovery'
 import { Draft, Workspace, RenderJob, Language, CandidateList, ImportOptions, Goal, AnalysisMode, AnalysisPreferences, SubtitleCue, FramingStatus, AutoFrameResult, PlatformStrategySummary, OutputVariant, PostCopy, HookPackage } from './types'
 import { noteWorkspaceCompletion } from './noticeRuntime'
 import { effectiveSubtitles } from './subtitleState'
-export type SourcePreview = { status: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; version?: string; error?: string }
+import type { DurableImportQueue, DurableQueueBatch, DurableQueueItem, DurableQueueItemInput } from './batchImportQueue'
+export type SourcePreview = { status: 'idle' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'; version?: string; error?: string; recommended?: boolean }
 export type NleFormat = 'premiere_xml' | 'fcpxml' | 'edl' | 'jianying' | 'capcut'
 export type NleDelivery = 'zip' | 'local_draft'
 export type NleDestination = { detected: boolean; path: string }
@@ -42,14 +43,16 @@ export function exportPoster(projectId: string, job: RenderJob, stamp = 0) {
 }
 
 export const studioApi = {
-  preparePreview: (pid: string): Promise<SourcePreview> => api.post(`/studio/${pid}/source-preview`),
-  previewStatus: (pid: string): Promise<SourcePreview> => api.get(`/studio/${pid}/source-preview`),
+  preparePreview: (pid: string, automatic: boolean, signal: AbortSignal): Promise<SourcePreview> =>
+    api.post(`/studio/${pid}/source-preview`, undefined, { params: { automatic }, signal, timeout: 10_000 }),
+  previewStatus: (pid: string, signal?: AbortSignal): Promise<SourcePreview> =>
+    api.get(`/studio/${pid}/source-preview`, { signal, timeout: 10_000 }),
   compatibleSource: (pid: string, version: string) => `${api.defaults.baseURL}/studio/${pid}/source-preview/video?v=${version}`,
   analysisPreferences: (): Promise<AnalysisPreferences> => api.get('/studio/analysis-preferences'),
   saveAnalysisPreferences: (body: AnalysisPreferences): Promise<AnalysisPreferences> => observeStudioOperation('studio_analysis_preferences', () => api.put('/studio/analysis-preferences', body), undefined, { analysis_mode: body.analysis_mode, allow_visual_screening: body.allow_visual_screening }),
   source: (pid: string) => `${api.defaults.baseURL}/studio/${pid}/source`,
-  subtitles: (pid: string, draftId: string | undefined, width: number, height: number, style: Draft['subtitle_style'], signal: AbortSignal): Promise<{ cues: SubtitleCue[] }> =>
-    api.get(`/studio/${pid}/subtitles`, { signal, params: { ...(draftId ? { draft_id: draftId } : {}), width, height, style } }),
+  subtitles: (pid: string, draftId: string | undefined, width: number, height: number, style: Draft['subtitle_style'], signal: AbortSignal, lineLimit?: number | null): Promise<{ cues: SubtitleCue[]; line_limit: number }> =>
+    api.get(`/studio/${pid}/subtitles`, { signal, params: { draft_id: draftId, width, height, style, line_limit: lineLimit } }),
   framingStatus: (): Promise<FramingStatus> => api.get('/studio/framing/status'),
   framingInstall: (): Promise<FramingStatus & { started: boolean }> => observeStudioOperation('studio_framing_install', () => api.post('/studio/framing/install'), (_result, props) => workflow.watch('framing-runtime', 'runtime', undefined, undefined, props, true)),
   autoFrame: (pid: string, draft: Draft, trigger: 'auto' | 'manual' | 'portrait_preset' = 'manual'): Promise<AutoFrameResult> => observeStudioOperation('studio_auto_frame', () => api.post(`/studio/${pid}/auto-frame`, draft, { timeout: 120000 }), (result: AutoFrameResult, props) => {
@@ -67,6 +70,50 @@ export const studioApi = {
       }
       return res
     }),
+  importQueue: (): Promise<DurableImportQueue> => api.get('/studio/import-queue'),
+  createImportQueueBatch: (body: {
+    batch_key: string
+    name: string
+    options: ImportOptions
+    features?: Record<string, unknown>
+    items: DurableQueueItemInput[]
+    start_immediately: boolean
+  }): Promise<DurableQueueBatch> => api.post('/studio/import-queue/batches', body, { timeout: 0 }),
+  uploadImportQueueSource: (
+    itemId: string,
+    video: File,
+    subtitle: File | null,
+    onProgress?: (ratio: number) => void,
+  ): Promise<{ item: DurableQueueItem }> => {
+    const body = new FormData()
+    body.append('video', video)
+    if (subtitle) body.append('subtitle', subtitle)
+    return api.put(`/studio/import-queue/items/${encodeURIComponent(itemId)}/source`, body, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+      onUploadProgress: event => {
+        if (onProgress && event.total) onProgress(Math.max(0, Math.min(1, event.loaded / event.total)))
+      },
+    })
+  },
+  uploadImportQueueSubtitle: (itemId: string, subtitle: File): Promise<{ item: DurableQueueItem }> => {
+    const body = new FormData()
+    body.append('subtitle', subtitle)
+    return api.put(`/studio/import-queue/items/${encodeURIComponent(itemId)}/subtitle`, body, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+    })
+  },
+  patchImportQueueItem: (itemId: string, body: { source_window?: 'review' | 'first' | 'full'; name?: string }): Promise<{ item: DurableQueueItem }> =>
+    api.patch(`/studio/import-queue/items/${encodeURIComponent(itemId)}`, body),
+  controlImportQueue: (action: 'start' | 'pause' | 'recover'): Promise<DurableImportQueue> =>
+    api.post('/studio/import-queue/control', { action }),
+  retryImportQueueItem: (itemId: string): Promise<{ item: DurableQueueItem }> =>
+    api.post(`/studio/import-queue/items/${encodeURIComponent(itemId)}/retry`),
+  deleteImportQueueItem: (itemId: string): Promise<{ deleted: string }> =>
+    api.delete(`/studio/import-queue/items/${encodeURIComponent(itemId)}`),
+  clearImportQueueTerminal: (): Promise<{ deleted: number }> =>
+    api.delete('/studio/import-queue/terminal'),
   /** F4: info-only URL probe before download (10s). */
   inspectUrl: (body: { url: string; browser?: string; analysis_mode?: string }): Promise<{
     title?: string | null

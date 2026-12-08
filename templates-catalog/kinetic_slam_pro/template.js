@@ -2,20 +2,17 @@
   'use strict';
   var state = {};
   var root = document.getElementById('stage');
-  var mctx = document.createElement('canvas').getContext('2d');
+  var K = window.ACSvgKit;
   var esc = window.ACTemplate.esc;
   var M = window.ACMotion;
   var FONT = "'PingFang SC', 'Noto Sans SC', 'Helvetica Neue', Impact, sans-serif";
+  function measureW(text, sz, wt, family) { return K.measureW(text, sz, wt, family || FONT); }
 
   var intro = { y: -40, scale: 1.35, opacity: 0, barW: 0 };
   var tl = M.createTimeline()
     .fromTo(intro, { y: -36, scale: 1.28, opacity: 0 }, { y: 0, scale: 1.0, opacity: 1 }, 0.05, 0.34, 'back.out')
     .fromTo(intro, { barW: 0 }, { barW: 1 }, 0.16, 0.38, 'expo.out');
 
-  function measureW(text, sz, wt) {
-    mctx.font = (wt || 800) + ' ' + sz + 'px ' + FONT;
-    return Math.max(1, mctx.measureText(text).width);
-  }
 
   function fitBadge(text, maxW, startSz, minSz, wt) {
     var sz = startSz;
