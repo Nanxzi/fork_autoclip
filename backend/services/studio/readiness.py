@@ -138,7 +138,11 @@ def _whisper_ready_fallback() -> dict | None:
         if whisper_runtime.get_status().get('status') != 'installed':
             return None
         manager = get_model_manager()
-        for candidate in ('base', 'small', 'tiny', 'medium', 'large-v3'):
+        seen: set[str] = set()
+        for candidate in ('base', 'small', 'large-v3-turbo', 'tiny', 'medium', 'large-v3', *manager.model_configs.keys()):
+            if candidate in seen:
+                continue
+            seen.add(candidate)
             if candidate in manager.model_configs and manager.get_local_model_path(candidate) is not None:
                 return _check(True, 'whisper_installed', label=f'本地 {candidate}', fallback_from='sensevoice_local')
     except Exception:  # noqa: BLE001
@@ -260,6 +264,42 @@ def _ffmpeg() -> dict:
     return _check(False, 'missing', label='FFmpeg')
 
 
+def _vision_available(settings: ai_models.ModelSettings) -> bool:
+    try:
+        return ai_models.vision_endpoint(settings) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _cloud_asr_candidate(settings: ai_models.ModelSettings) -> dict | None:
+    """Return a ready connected provider's supported sync cloud ASR model, if any."""
+    try:
+        from backend.core import asr_model_catalog, provider_presets
+        for conn in settings.connections:
+            if conn.validation_status == 'failed':
+                continue
+            provider_id = conn.catalog_provider_id or conn.provider
+            preset = provider_presets.get_provider(provider_id)
+            if preset and preset.auth == 'api_key' and not (conn.api_key or '').strip():
+                continue
+            candidates = list(asr_model_catalog.current_models().get(provider_id) or [])
+            if preset and getattr(preset, 'candidates', None):
+                for m in preset.candidates.get('asr') or []:
+                    if m not in candidates:
+                        candidates.insert(0, m)
+            for model_id in candidates:
+                if asr_model_catalog.adapter(provider_id, model_id):
+                    return {
+                        'connection_id': conn.id,
+                        'provider': provider_id,
+                        'provider_name': (preset.short_name if preset else None) or conn.name or provider_id,
+                        'model': model_id,
+                    }
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def report() -> dict:
     settings = ai_models.for_editing()
     from backend.services.studio import planning
@@ -279,6 +319,8 @@ def report() -> dict:
     return {
         'analysis_mode': mode,
         'ready': all(item['ok'] for name, item in checks.items() if name != 'transcription') and checks['analysis']['ok'],
+        'vision_available': _vision_available(settings),
+        'cloud_asr_candidate': _cloud_asr_candidate(settings),
         'checks': checks,
     }
 
