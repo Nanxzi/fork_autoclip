@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -112,38 +112,74 @@ def item_directory(item_id: str) -> Path:
     return _owned_child(root, item_id)
 
 
+_MARKER_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2)
+
+
+def _read_marker_bytes(marker: Path) -> bytes:
+    for delay in (*_MARKER_RETRY_DELAYS, None):
+        try:
+            return marker.read_bytes()
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+    return b""
+
+
 def _initialize_marker(path: Path) -> None:
     marker = initialized_marker(path)
+    if marker.is_symlink():
+        raise QueueCorrupt("queue initialization marker is invalid")
+    if marker.exists():
+        if _read_marker_bytes(marker) != _INITIALIZED:
+            raise QueueCorrupt("queue initialization marker is invalid")
+        return
+    temporary = marker.with_name(f".{marker.name}.{uuid.uuid4().hex}.tmp")
     try:
         fd = os.open(
-            marker,
+            temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
-    except FileExistsError:
-        if marker.is_symlink() or marker.read_bytes() != _INITIALIZED:
-            raise QueueCorrupt("queue initialization marker is invalid") from None
-        return
-    try:
-        os.write(fd, _INITIALIZED)
-        os.fsync(fd)
+        try:
+            os.write(fd, _INITIALIZED)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for delay in (*_MARKER_RETRY_DELAYS, None):
+            if marker.is_symlink():
+                raise QueueCorrupt("queue initialization marker is invalid")
+            try:
+                os.replace(temporary, marker)
+                return
+            except (PermissionError, FileExistsError):
+                if marker.exists() and not marker.is_symlink():
+                    try:
+                        if _read_marker_bytes(marker) == _INITIALIZED:
+                            return
+                    except OSError:
+                        pass
+                if delay is None:
+                    raise
+                time.sleep(delay)
     finally:
-        os.close(fd)
+        with suppress(OSError):
+            if temporary.exists():
+                temporary.unlink()
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
-    conn.execute(f"PRAGMA application_id={APPLICATION_ID}")
-    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-    conn.executescript(
-        """
-        CREATE TABLE control (
+    from backend.core.database import _SQLITE_RETRY_DELAYS, is_transient_sqlite_operational_error
+
+    schema_sql = """
+        CREATE TABLE IF NOT EXISTS control (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             desired_state TEXT NOT NULL CHECK (desired_state IN ('running', 'paused')),
             last_error TEXT NOT NULL DEFAULT '',
             last_instance TEXT,
             updated_at TEXT NOT NULL
         );
-        CREATE TABLE batches (
+        CREATE TABLE IF NOT EXISTS batches (
             id TEXT PRIMARY KEY,
             batch_key TEXT NOT NULL UNIQUE,
             name TEXT NOT NULL,
@@ -152,7 +188,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             payload_hash TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-        CREATE TABLE items (
+        CREATE TABLE IF NOT EXISTS items (
             id TEXT PRIMARY KEY,
             batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
             position INTEGER NOT NULL,
@@ -175,11 +211,20 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL,
             UNIQUE(batch_id, position)
         );
-        CREATE INDEX items_status_position ON items(status, position);
-        INSERT INTO control(singleton, desired_state, last_error, last_instance, updated_at)
+        CREATE INDEX IF NOT EXISTS items_status_position ON items(status, position);
+        INSERT OR IGNORE INTO control(singleton, desired_state, last_error, last_instance, updated_at)
         VALUES (1, 'paused', '', NULL, datetime('now'));
         """
-    )
+    for delay in (*_SQLITE_RETRY_DELAYS, None):
+        try:
+            conn.execute(f"PRAGMA application_id={APPLICATION_ID}")
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            conn.executescript(schema_sql)
+            return
+        except sqlite3.OperationalError as exc:
+            if delay is None or not is_transient_sqlite_operational_error(exc):
+                raise
+            time.sleep(delay)
 
 
 def connect() -> sqlite3.Connection:
