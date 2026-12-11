@@ -39,7 +39,12 @@ async def _stage_for_gate(video_file: UploadFile, *, srt_file: Optional[UploadFi
                                 subtitle_bytes=subtitle_bytes, route='content')
 
 
-from .studio import stage_upload, _stage_for_gate as stage_for_gate  # noqa: E402
+from .studio import ALLOWED_VIDEO_EXTENSIONS, stage_upload, _stage_for_gate as stage_for_gate  # noqa: E402
+
+
+def is_supported_video_name(filename: str | None) -> bool:
+    """Accept the same containers the Studio intake already supports."""
+    return Path(filename or '').suffix.lower() in ALLOWED_VIDEO_EXTENSIONS
 
 
 @router.post("/upload", response_model=ProjectResponse)
@@ -53,7 +58,7 @@ async def upload_files(
     """Upload video file and optional subtitle file to create a new project. If no subtitle is provided, Whisper will automatically generate one."""
     try:
         # 验证视频文件类型
-        if not video_file.filename.lower().endswith(('.mp4', '.avi', '.mov', '.mkv', '.webm')):
+        if not is_supported_video_name(video_file.filename):
             raise HTTPException(status_code=400, detail="Invalid video file format")
         
         # 验证字幕文件类型（如果提供）
@@ -715,9 +720,10 @@ async def generate_project_thumbnail(
         if not video_path.exists():
             raise HTTPException(status_code=400, detail="Video file not found")
         
-        # 生成缩略图
+        # 生成缩略图（放到线程池避免同步 ffmpeg 阻塞 asyncio 事件循环和 /health 探针）
+        from starlette.concurrency import run_in_threadpool
         from ...utils.thumbnail_generator import generate_project_thumbnail
-        thumbnail_data = generate_project_thumbnail(project_id, video_path)
+        thumbnail_data = await run_in_threadpool(generate_project_thumbnail, project_id, video_path)
         
         if thumbnail_data:
             # 保存缩略图到数据库

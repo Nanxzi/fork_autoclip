@@ -305,7 +305,7 @@ Browse 16+ clips, covers, and post copy in the **[Showcase →](https://autoclip
 
 > **New to AutoClip?** Follow the **[2-Minute Desktop Quickstart (with UI GIFs) →](docs/QUICKSTART.en.md)** — step-by-step setup with zero paid configuration needed.
 
-> Installers are built publicly on GitHub Actions (`Desktop Build`) with `build-provenance.json` SHA-256 verification. First launch on an unsigned build: on **macOS** run `xattr -dr com.apple.quarantine "/Applications/AutoClip Desktop.app"` (or *System Settings → Privacy &amp; Security → Open Anyway*); on **Windows** click **More info → Run anyway** on SmartScreen. See **[Code Signing &amp; Verification Policy](CODE_SIGNING.md)** (notarization tracked in [#119](https://github.com/zhouxiaoka/autoclip/issues/119)).
+> Installers are built publicly on GitHub Actions (`Desktop Build`) with `build-provenance.json` SHA-256 verification. **macOS (Apple Silicon)** is Apple Developer ID signed &amp; notarized — drag to Applications and double-click to open directly. **Windows x64** is currently unsigned: click **More info → Run anyway** on SmartScreen. See **[Code Signing &amp; Verification Policy](CODE_SIGNING.md)** (Windows signing tracked in [#119](https://github.com/zhouxiaoka/autoclip/issues/119)).
 
 ### 2. CLI &amp; MCP (Claude Code, Cursor, Codex, OpenCode &amp; scripts)
 
@@ -388,6 +388,16 @@ Measured on an Apple Silicon Mac (LLM cost estimated with `qwen-plus`; excludes 
       <strong>MiniMax H3 Video Generation API · MetaSota (秘塔科技)</strong><br>
       MetaSota delivers high-value MiniMax H3 video generation backed by <strong>8,000 GPUs</strong>: from <strong>¥0.01/sec (768P)</strong> and <strong>¥0.016/sec (1080P)</strong>. Supports direct <strong>30-second</strong> video output with OpenAI-compatible API and ComfyUI integration — cheaper than self-hosting.<br>
       🎁 Sign up via this <a href="https://metaso.cn/minimax-h3/?s=autoclip"><strong>exclusive AutoClip link</strong></a> to claim free starter credits and exclusive discounts.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://cogfoundry.ai/?from=autoclip"><img src="docs/sponsors/cogfoundry.png" alt="CogFoundry" width="84"></a><br>
+      <a href="https://cogfoundry.ai/?from=autoclip"><strong>CogFoundry</strong></a>
+    </td>
+    <td>
+      <strong>CogFoundry</strong> is a Singapore-based, production-grade AI execution platform that gives developers and teams single-key access to leading text, image, video, and audio models, with built-in queue and rate-limit scheduling. We are building the foundation to turn AI capabilities into repeatable, predictable outcomes.<br>
+      🎁 <strong>Exclusive perk for AutoClip users:</strong> Sign up via this <a href="https://cogfoundry.ai/?from=autoclip"><strong>exclusive link</strong></a> to claim a <strong>$1 welcome bonus</strong> and unlock our limited-time Launch Offer — <strong>5% bonus credit</strong> on your first top-up, <strong>0% platform fee</strong>, and <strong>no top-up minimum</strong>.
     </td>
   </tr>
   <tr>

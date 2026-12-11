@@ -298,19 +298,48 @@ def _info_thumbnail(info) -> str:
 INSPECT_SOCKET_TIMEOUT = 8
 
 
+def _extract_chapters(info, duration=None):
+    """Normalize yt-dlp chapter metadata into bounded ``{title, start_sec, end_sec}`` dicts."""
+    raw = info.get('chapters') if isinstance(info, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = float(item.get('start_time'))
+            end = float(item.get('end_time'))
+        except (TypeError, ValueError):
+            continue
+        if start < 0 or end <= start:
+            continue
+        if isinstance(duration, (int, float)) and duration > 0:
+            end = min(end, float(duration))
+            if end <= start:
+                continue
+        title = str(item.get('title') or '').strip()[:120]
+        if not title:
+            continue
+        out.append({'title': title, 'start_sec': round(start, 2), 'end_sec': round(end, 2)})
+        if len(out) >= 60:
+            break
+    out.sort(key=lambda ch: ch['start_sec'])
+    return out
+
+
 def inspect_url(url, browser=None):
     """yt-dlp info-only probe before download (F4). Returns metadata for the import preview card."""
     _j = jobs_facade()
     from backend.utils.download_recovery import extract_info_with_recovery
-    from backend.utils.ffmpeg_utils import get_ffmpeg_path, ytdlp_js_runtimes
+    from backend.utils.ffmpeg_utils import ytdlp_ffmpeg_options
     options = {
         'skip_download': True,
         'quiet': True,
         'noplaylist': True,
-        'ffmpeg_location': get_ffmpeg_path(),
         'writesubtitles': False,
         'writeautomaticsub': False,
-        **ytdlp_js_runtimes(),
+        **ytdlp_ffmpeg_options(),
         # Bound the worker so asyncio.wait_for(10) does not leave yt-dlp running for 30s+.
         'socket_timeout': _j.INSPECT_SOCKET_TIMEOUT,
         'retries': 0,
@@ -327,9 +356,12 @@ def inspect_url(url, browser=None):
         duration = float(duration) if duration is not None else None
     except (TypeError, ValueError):
         duration = None
+    chapters = _extract_chapters(info, duration)
     return {
         'title': str(info.get('title') or '')[:200],
         'duration': duration,
+        'duration_sec': duration,
+        'chapters': chapters,
         'has_manual_subtitle': bool(code),
         'has_auto_subtitle': bool(auto_code),
         'language': str(info.get('language') or '')[:32] or None,
@@ -342,12 +374,12 @@ def inspect_url(url, browser=None):
 def download(project_id, url, browser, import_options=None):
     _j = jobs_facade()
     from backend.core.desktop_env_guard import check_heavy_job_disk_space
-    from backend.utils.ffmpeg_utils import get_ffmpeg_path, ytdlp_js_runtimes
+    from backend.utils.ffmpeg_utils import ytdlp_ffmpeg_options
     folder = _j.store.directory(project_id) / 'raw'
     folder.mkdir(exist_ok=True)
     check_heavy_job_disk_space((folder,))
     progress = _j.download_progress_hook(project_id)
-    options = {'format': 'bestvideo[height<=1080]+bestaudio/best[height<=1080]', 'outtmpl': str(folder / 'input.%(ext)s'), 'merge_output_format': 'mp4', 'noplaylist': True, 'quiet': True, 'ffmpeg_location': get_ffmpeg_path(), 'socket_timeout': 30, 'progress_hooks': [progress], 'postprocessor_hooks': [progress], **ytdlp_js_runtimes()}
+    options = {'format': 'bestvideo[height<=1080]+bestaudio/best[height<=1080]', 'outtmpl': str(folder / 'input.%(ext)s'), 'merge_output_format': 'mp4', 'noplaylist': True, 'quiet': True, 'socket_timeout': 30, 'progress_hooks': [progress], 'postprocessor_hooks': [progress], **ytdlp_ffmpeg_options()}
     if browser:
         options['cookiesfrombrowser'] = (browser,)
     from backend.utils.download_recovery import download_with_recovery
