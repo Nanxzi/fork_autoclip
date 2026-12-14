@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from backend.core.failure_codes import UserFacingError
+from backend.services.studio.render_parts.preflight_and_probe import check_remix_duration
 
 
 def _r():
@@ -85,6 +86,7 @@ def _encode_draft(
                     strip_caption_punctuation=draft.strip_caption_punctuation,
                     subtitle_mode=draft.subtitle_mode,
                     caption_appearance=draft.caption_appearance,
+                    canvas_size=(w, h),
                 )
                 if (
                     overlay_job
@@ -104,6 +106,7 @@ def _encode_draft(
                             subtitle_mode=draft.subtitle_mode,
                             caption_appearance=draft.caption_appearance,
                             entry=overlay_spec.overlay.back_entry,
+                            canvas_size=(w, h),
                         )
                         if back_job and back_job.path:
                             back_overlay_path = back_job.path
@@ -599,6 +602,8 @@ def _encode_draft(
                         html_template=html_template,
                         preferred_skin=_skin,
                     )
+            if draft.remix_limit_seconds is not None:
+                check_remix_duration(partial, draft.remix_limit_seconds)
             outro_report = {}
             outro_applied = append_outro(partial, ready, width=w, height=h, enabled=brand_outro, report=outro_report)
             if brand_outro and not outro_applied:

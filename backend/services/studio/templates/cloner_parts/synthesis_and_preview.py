@@ -15,6 +15,9 @@ import yaml
 from backend.core.failure_codes import UserFacingError
 from backend.services.studio.templates.spec import is_valid_template_slug
 
+from .caption_renderer import CAPTION_JS
+from .layer_renderer import LAYER_JS
+
 
 def _cl():
     from backend.services.studio.templates import cloner as m
@@ -90,7 +93,10 @@ def _replace_with_retry(src: Path, dest: Path, *, retries: int = 5) -> None:
 def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
     """Deterministically generate a security-compliant, ACMotion-powered template directory."""
     cl = _cl()
-    bp = bp.normalized()
+    from .style_document import SCALES, SOURCE_FILE, StyleDocument
+
+    document = StyleDocument.from_blueprint(bp.normalized())
+    bp = document.blueprint()
     if dest_dir.exists():
         # Refresh in place so an open Windows <video> handle inside preview/ does not trigger
         # PermissionError during refine/revert/save; clean stale non-preview entries safely.
@@ -107,13 +113,21 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     cl.shutil.copy2(cl._shared_sdk_path(), dest_dir / 'ac-template-sdk.js')
 
-    scale_map = {'S': 0.88, 'M': 1.0, 'L': 1.15}
+    (dest_dir / SOURCE_FILE).write_text(document.model_dump_json(indent=2), encoding='utf-8')
+    scale_map = SCALES
+    # The target is a full-face crop with the eyes near 38% height. A reference
+    # framed as a wide shot can otherwise put its chest-level captions over eyes.
+    from .font_fit import FACES, ROOT
+
+    spec = bp.resolved_caption_spec()
+    face = FACES.get(spec.font.family or bp.matched_face)
+    caption_y = max(0.56, spec.geometry.anchor_y)
     spec_dict: dict[str, Any] = {
         'id': template_id,
         'version': 2,
         'name': {'zh': bp.name_zh, 'en': bp.name_en},
         'fit': {'formats': {'vlog': 1.0, 'sit_down_interview': 0.95, 'podcast_studio': 0.9}, 'needs_face': True},
-        'canvas': {'aspects': ['portrait'], 'overlay_px': [1080, 1920], 'fps': 30},
+        'canvas': {'aspects': ['portrait', 'landscape'], 'overlay_px': [1080, 1920], 'fps': 30},
         'base': {
             'framing': 'full_face',
             'face_y': 0.38,
@@ -127,7 +141,7 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
         'overlay': {
             'entry': 'index.html',
             **({'back_entry': 'back.html'} if bp.depth_enabled else {}),
-            'slots': {'hook': {'top': 180, 'alt_top': 180}, 'subtitle': {'top': 1440, 'max_rows': 2}},
+            'slots': {'hook': {'top': 180, 'alt_top': 180}, 'subtitle': {'top': round(caption_y * 1920 - spec.font.size_px / 2), 'max_rows': spec.geometry.max_rows}},
             'safe_area': 'tiktok',
             'limits': {'emphasis_gap_s': 2.0},
         },
@@ -135,7 +149,7 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
         'audio': {'bgm': 'none'},
         'cover': {'layout': 'street_9x16', 'from_overlay': True},
         'caption_layout': {
-            'font_px': 48,
+            'font_px': round(spec.font.size_px / (spec.geometry.max_rows ** 0.5)) if face else spec.font.size_px,
             'inset_px': 84,
             'source_limit': 36,
             'paging_mode': 'phrase',
@@ -143,6 +157,7 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
             'strip_speaker_prefix': True,
             'en_key_propagates': False,
             'burn_cover_title': True,
+            'content_binding': 'focus_emoji' if bp.emoji_position != 'none' and bp.emoji_policy == 'auto' else 'focus',
             'keep_punctuation': True,
         },
         'meta': {
@@ -174,22 +189,72 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
         'condensed': "'Impact', 'PingFang SC', 'Noto Sans SC', sans-serif",
     }[bp.font_style]
 
+    font_rule = preload = ''
+    weight = 900
+    if face:
+        name, weight = face
+        license_name = name.split('-')[0].split('.')[0] + '-OFL.txt'
+        font_dir = dest_dir / 'fonts'
+        font_dir.mkdir(exist_ok=True)
+        for asset in (name, license_name):
+            cl.shutil.copy2(ROOT / asset, font_dir / asset)
+        font_rule = (
+            f"@font-face{{font-family:ACMatch;font-weight:{weight};"
+            f"src:url('./fonts/{name}') format('truetype');font-display:block}}"
+        )
+        font_css = "'ACMatch', " + font_css
+        preload = f'<span style="position:absolute;opacity:0;font:{weight} 32px ACMatch">Aa中</span>'
+
+    if spec.font.script == 'cjk' or (spec.font.script == 'mixed' and spec.font.family.startswith('noto')):
+        for family in sorted({l.family for l in bp.layers} & {'sans', 'serif'}):
+            alias = 'ACLayer' + family
+            stem = 'Noto' + family.title() + 'SC'
+            font_dir = dest_dir / 'fonts'
+            font_dir.mkdir(exist_ok=True)
+            for suffix in ('.ttf', '-OFL.txt'):
+                cl.shutil.copy2(ROOT / (stem + suffix), font_dir / (stem + suffix))
+            font_rule += (
+                f"@font-face{{font-family:{alias};font-weight:100 900;"
+                f"src:url('./fonts/{stem}.ttf') format('truetype');font-display:block}}"
+            )
+            preload += f'<span style="position:absolute;opacity:0;font:700 32px {alias}">中</span>'
+
     (dest_dir / 'style.css').write_text(
         '* { box-sizing: border-box; margin: 0; padding: 0; }\n'
-        'html, body { width: 1080px; height: 1920px; overflow: hidden; background: transparent; }\n'
-        '#stage { width: 1080px; height: 1920px; position: relative; }\n',
+        'html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }\n'
+        '#stage { width: 100%; height: 100%; position: relative; }\n' + font_rule,
         encoding='utf-8',
     )
     (dest_dir / 'index.html').write_text(
         '<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="./style.css"></head>\n'
-        '<body><div id="stage"></div><script src="./ac-template-sdk.js"></script><script src="./template.js"></script></body></html>\n',
+        '<body>' + preload + '<div id="stage"></div><script src="./ac-template-sdk.js"></script><script src="./template.js"></script></body></html>\n',
         encoding='utf-8',
     )
 
+    paint = bp.caption_paint
+    if paint == 'auto':
+        paint = 'word_box' if bp.caption_motion == 'karaoke_pill' else 'highlight'
     cfg_json = json.dumps({
+        'spec': spec.model_dump(mode='json'),
+        'weight': spec.font.weight,
+        'glow': spec.glow.radius_px if spec.glow.enabled else 0,
+        'layers': [layer.model_dump() for layer in bp.layers],
+        'emoji': bp.emoji_position,
+        'angles': spec.geometry.angles,
+        'emphasisScale': spec.motion.emphasis_scale,
+        'captionPaint': paint,
+        'captionY': caption_y,
+        'captionPx': spec.font.size_px,
+        'captionRows': spec.geometry.max_rows,
+        'captionWidth': spec.geometry.max_width_ratio,
+        'uppercase': spec.fill.uppercase,
+        'tilt': spec.geometry.tilt_deg,
+        'stroke': spec.stroke.width_px,
+        'defaultScale': bp.font_scale,
+        'defaultGrain': bp.grain_enabled,
         'fontFamily': font_css,
-        'textColor': bp.text_color,
-        'accentColor': bp.accent_color,
+        'textColor': spec.fill.text_color,
+        'accentColor': spec.fill.accent_color,
         'captionMotion': bp.caption_motion,
         'headerStyle': bp.header_style,
         'vignette': bp.vignette_strength,
@@ -205,8 +270,8 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
   var esc = window.ACTemplate.esc;
   var M = window.ACMotion;
 
-  function measureW(text, sz, weight) {{
-    mctx.font = (weight || 800) + ' ' + sz + 'px ' + CFG.fontFamily;
+  function measureW(text, sz, weight, family, italic) {{
+    mctx.font = ((italic == null ? CFG.spec.font.italic : italic) ? 'italic ' : '') + (weight || 800) + ' ' + sz + 'px ' + (family || CFG.fontFamily);
     return Math.max(1, mctx.measureText(text).width);
   }}
 
@@ -216,80 +281,66 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
     var t = Number(tSeconds) || 0;
     var lang = state.audience_language || 'zh';
     var accent = M.getVar(state, 'accent_color', CFG.accentColor);
-    var scaleKey = M.getVar(state, 'font_scale', 'M');
-    var fScale = CFG.scaleMap[scaleKey] || 1.0;
-    var grainOn = M.getVar(state, 'grain_enabled', false);
+    var scaleKey = M.getVar(state, 'font_scale', CFG.defaultScale);
+    var fScale = (CFG.scaleMap[scaleKey] || 1.0) / CFG.scaleMap[CFG.defaultScale];
+    var grainOn = M.getVar(state, 'grain_enabled', CFG.defaultGrain);
 
-    var parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">'];
+    var W = (state.canvas && state.canvas.width) || (state.aspect === 'landscape' ? 1920 : 1080);
+    var H = (state.canvas && state.canvas.height) || (state.aspect === 'landscape' ? 1080 : 1920);
+    var isLandscape = W > H;
+    var parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">'];
     if (CFG.vignette > 0.02) parts.push(M.renderVignette(CFG.vignette));
-    if (grainOn) parts.push(M.renderGrain(0.06));
+    // Rendering a full-canvas turbulence filter on every frame can exhaust
+    // the overlay budget. Tile a small seamless patch on either canvas.
+    if (grainOn) parts.push('<defs><filter id="noise" x="0" y="0" width="100%" height="100%">' +
+      '<feTurbulence type="fractalNoise" baseFrequency=".82" numOctaves="2" stitchTiles="stitch"/></filter>' +
+      '<pattern id="grain" patternUnits="userSpaceOnUse" width="128" height="128">' +
+      '<rect width="128" height="128" filter="url(#noise)"/></pattern></defs>' +
+      '<rect width="'+W+'" height="'+H+'" fill="url(#grain)" opacity=".06"/>');
 
-    // Optional top header in face-safe zone (y=150..240)
+    // Optional top header in face-safe zone
     var lines = (state.title_lines || []).filter(Boolean);
-    var topText = (state.kicker || lines[0] || '').trim();
-    if (topText && CFG.headerStyle !== 'none') {{
+    var topText = (lines[0] || state.kicker || '').trim();
+    {LAYER_JS}
+    if (!hasTitle && topText && CFG.headerStyle !== 'none') {{
+      var headerY = 0;
+      if (protectedY) {{
+        var headerRange = [[H*safeTop+12,H*safeTop+162],[protectedY[1]+8,protectedY[1]+158]].find(function(r){{
+          return occupied.every(function(b){{return b === headerBand || r[1]<=b[0] || r[0]>=b[1];}});
+        }});
+        if (headerRange) headerY = headerRange[0]-112;
+      }}
+      parts.push('<g transform="translate(0 '+headerY+')">');
       var hp = M.easeOutCubic(t / 0.25);
-      if (CFG.headerStyle === 'pill_hook') {{
-        var pw = Math.min(820, measureW(topText, 30, 800) + 48);
+      var midX = Math.round(W / 2);
+      if (CFG.headerStyle === 'serif_title' && lines.length) {{
+        var heading = lines.join(' ').toUpperCase();
+        mctx.font = '900 126px Georgia,serif';
+        var sz = Math.min(126, 126 * (W * 0.86) / Math.max(1, mctx.measureText(heading).width));
+        parts.push('<text x="' + midX + '" y="' + Math.round(H * 0.117) + '" opacity="' + hp.toFixed(3) + '" text-anchor="middle" font-family="Georgia,serif" font-size="' + sz + '" font-weight="900" fill="' + accent + '">' + esc(heading) + '</text>');
+      }} else if (CFG.headerStyle === 'pill_hook' && lines.length) {{
+        var pillText = lines[0].trim();
+        var pw = Math.min(W - 160, measureW(pillText, 30, 800) + 48);
         parts.push('<g opacity="' + hp.toFixed(3) + '">');
-        parts.push('<rect x="' + ((1080 - pw) / 2).toFixed(1) + '" y="146" width="' + pw.toFixed(1) + '" height="50" rx="25" fill="' + accent + '"/>');
-        parts.push('<text x="540" y="180" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="28" font-weight="800" fill="#14151A">' + esc(topText.slice(0, 22)) + '</text>');
+        parts.push('<rect x="' + ((W - pw) / 2).toFixed(1) + '" y="146" width="' + pw.toFixed(1) + '" height="50" rx="25" fill="' + accent + '"/>');
+        parts.push('<text x="' + midX + '" y="180" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="28" font-weight="800" fill="#14151A">' + esc(pillText.slice(0, 22)) + '</text>');
         parts.push('</g>');
       }} else if (CFG.headerStyle === 'issue_line') {{
         parts.push('<g opacity="' + hp.toFixed(3) + '">');
-        parts.push('<line x1="84" y1="176" x2="996" y2="176" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="2"/>');
-        parts.push('<text x="540" y="162" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="24" letter-spacing="4" fill="#FFFFFF">' + esc(topText.slice(0, 26).toUpperCase()) + '</text>');
+        parts.push('<line x1="84" y1="176" x2="' + (W - 84) + '" y2="176" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="2"/>');
+        parts.push('<text x="' + midX + '" y="162" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="24" letter-spacing="4" fill="#FFFFFF">' + esc(topText.slice(0, 26).toUpperCase()) + '</text>');
         parts.push('</g>');
       }} else if (CFG.headerStyle === 'kpi_pill') {{
+        var kw = Math.min(700, W - 160);
         parts.push('<g opacity="' + hp.toFixed(3) + '">');
-        parts.push('<rect x="190" y="142" width="700" height="68" rx="18" fill="#14151A" fill-opacity="0.78" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>');
-        parts.push('<text x="540" y="186" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="32" font-weight="800" fill="' + accent + '">' + esc(topText.slice(0, 24)) + '</text>');
+        parts.push('<rect x="' + ((W - kw) / 2).toFixed(1) + '" y="142" width="' + kw + '" height="68" rx="18" fill="#14151A" fill-opacity="0.78" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>');
+        parts.push('<text x="' + midX + '" y="186" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="32" font-weight="800" fill="' + accent + '">' + esc(topText.slice(0, 24)) + '</text>');
         parts.push('</g>');
-      }}
-    }}
-
-    // Lower face-safe kinetic caption (y=1470)
-    var moment = window.ACTemplate.momentAt(state, t);
-    var chunks = M.chunkCaption(moment, lang, 4);
-    var capDigest = 'IDLE';
-    if (chunks.length) {{
-      var mStart = (moment.t0 != null ? moment.t0 : moment.start) || 0;
-      var mEnd = (moment.t1 != null ? moment.t1 : moment.end) || (mStart + 2.0);
-      var age = Math.max(0, t - mStart);
-      var prog = M.clamp01(age / Math.max(0.2, mEnd - mStart));
-      var activeIdx = M.staggerIndex(chunks.length, prog);
-      var sep = lang === 'en' ? ' ' : '';
-      var full = chunks.join(sep);
-      capDigest = full + '_' + activeIdx + '_' + accent + '_' + scaleKey;
-
-      var baseFz = Math.round((full.length > 22 ? 42 : 50) * fScale);
-      var sc = CFG.captionMotion === 'spring_pop' ? (0.86 + 0.14 * M.springPop(age, 0.24))
-             : CFG.captionMotion === 'kinetic_slam' ? M.kineticSlam(age, 0.2).scale : 1.0;
-      var op = CFG.captionMotion === 'blur_in' ? M.blurIn(age, 0.24).opacity : M.clamp01(age / 0.12);
-      var totalW = measureW(full, baseFz, 800);
-      var xCur = Math.max(64, (1080 - totalW) / 2);
-
-      parts.push('<g opacity="' + op.toFixed(3) + '" transform="translate(540,1470) scale(' + sc.toFixed(3) + ') translate(-540,-1470)">');
-      for (var i = 0; i < chunks.length; i++) {{
-        var tok = chunks[i];
-        var ww = measureW(tok, baseFz, 800);
-        var isAct = i === activeIdx;
-        if (isAct && CFG.captionMotion === 'karaoke_pill') {{
-          parts.push('<rect x="' + (xCur - 5).toFixed(1) + '" y="' + (1470 - baseFz + 4).toFixed(1) + '" width="' + (ww + 10).toFixed(1) + '" height="' + (baseFz + 14).toFixed(1) + '" rx="10" fill="' + accent + '"/>');
-          parts.push('<text x="' + xCur.toFixed(1) + '" y="1476" font-family="' + CFG.fontFamily + '" font-size="' + baseFz + '" font-weight="800" fill="#14151A">' + esc(tok) + '</text>');
-        }} else {{
-          var fillCol = isAct ? accent : CFG.textColor;
-          parts.push('<text x="' + xCur.toFixed(1) + '" y="1476" font-family="' + CFG.fontFamily + '" font-size="' + baseFz + '" font-weight="800" fill="' + fillCol + '" stroke="#0B0C10" stroke-width="10" paint-order="stroke" stroke-linejoin="round">' + esc(tok) + '</text>');
-        }}
-        xCur += ww + (sep ? measureW(sep, baseFz, 800) : 6);
       }}
       parts.push('</g>');
     }}
 
-    parts.push('</svg>');
-    root.innerHTML = parts.join('');
-    return 'CLONE_' + capDigest;
-  }};
+{CAPTION_JS}  }};
 
   window.occupiedRects = function () {{ return []; }};
 }})();
@@ -299,7 +350,7 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
     if bp.depth_enabled:
         (dest_dir / 'back.html').write_text(
             '<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="./style.css"></head>\n'
-            '<body><div id="stage"></div><script src="./ac-template-sdk.js"></script><script src="./back.js"></script></body></html>\n',
+            '<body>' + preload + '<div id="stage"></div><script src="./ac-template-sdk.js"></script><script src="./back.js"></script></body></html>\n',
             encoding='utf-8',
         )
         back_js = f'''(function () {{
@@ -313,9 +364,11 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
   window.setData = function (fill) {{ state = fill || {{}}; }};
   window.renderFrame = function (tSeconds) {{
     var t = Number(tSeconds) || 0;
+    var W = (state.canvas && state.canvas.width) || (state.aspect === 'landscape' ? 1920 : 1080);
+    var H = (state.canvas && state.canvas.height) || (state.aspect === 'landscape' ? 1080 : 1920);
     if (!M.getVar(state, 'depth_enabled', true)) {{
-      root.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920"></svg>';
-      return 'BACK_OFF';
+      root.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '"></svg>';
+      return 'BACK_OFF_' + W + 'x' + H;
     }}
     var accent = M.getVar(state, 'accent_color', CFG.accentColor);
     var moment = window.ACTemplate.momentAt(state, t);
@@ -324,14 +377,14 @@ def synthesize_template_dir(template_id: str, bp, dest_dir: Path) -> Path:
     var word = (chunks[0] || (state.title_lines && state.title_lines[0]) || 'FOCUS').replace(/[，。！？.,!?]/g, '').slice(0, 9).toUpperCase();
     var mStart = (moment && (moment.t0 != null ? moment.t0 : moment.start)) || 0;
     var p = M.easeOutQuint(Math.max(0, t - mStart) / 0.36);
-    var y = 515 + (1 - p) * 28;
+    var y = Math.round(H * 0.27) + (1 - p) * 28;
     var fz = word.length <= 4 ? 196 : (word.length <= 7 ? 156 : 124);
     root.innerHTML =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">' +
+      '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">' +
       '<g opacity="' + (0.25 + 0.72 * p).toFixed(3) + '">' +
-      '<text x="540" y="' + y.toFixed(1) + '" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="' + fz + '" font-weight="900" fill="' + accent + '" fill-opacity="0.92">' + esc(word) + '</text>' +
+      '<text x="' + Math.round(W / 2) + '" y="' + y.toFixed(1) + '" text-anchor="middle" font-family="' + CFG.fontFamily + '" font-size="' + fz + '" font-weight="900" fill="' + accent + '" fill-opacity="0.92">' + esc(word) + '</text>' +
       '</g></svg>';
-    return 'BACK_' + word + '_' + accent + '_' + Math.round(p * 10);
+    return 'BACK_' + W + 'x' + H + '_' + word + '_' + accent + '_' + Math.round(p * 10);
   }};
   window.occupiedRects = function () {{ return []; }};
 }})();
@@ -430,7 +483,9 @@ def render_clone_preview(
             original_audio=False,
             layout='crop',
             crop_x=0.34,
-            packaging=Packaging(version=2, template='editorial', audience_language=lang, source_language='en', cues=cues),
+            packaging=Packaging(version=2, template='editorial', audience_language=lang, source_language='en', cues=cues,
+                                title_lines=['好产品让复杂消失' if lang == 'zh' else 'Effortless Craft'],
+                                kicker='创作' if lang == 'zh' else 'STUDIO'),
         )
         res = render_draft(
             proj, vid_src, draft, f'{template_id}_{lang}', lambda _: None,
