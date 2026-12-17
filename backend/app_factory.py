@@ -85,7 +85,10 @@ def create_app(mode: str = "web") -> FastAPI:
     
     # 来源守卫在内、CORS 在外：预检由 CORS 应答，其他网页的写请求由守卫拦下。
     # 以前是 allow_origins=["*"] + allow_credentials，任意网页都能读设置里的 API Key。
+    from backend.core.api_auth import ApiTokenAuthMiddleware
+
     origins = allowed_origins()
+    app.add_middleware(ApiTokenAuthMiddleware)
     app.add_middleware(LocalOriginGuard, origins=origins, enforce_local_host=(mode == "desktop"))
     app.add_middleware(
         CORSMiddleware,
@@ -105,6 +108,13 @@ def create_app(mode: str = "web") -> FastAPI:
     @app.on_event("startup")
     async def startup_event():
         logger.info(f"启动 AutoClip API 服务 (模式: {mode})...")
+        from backend.core.settings_auth import warn_if_non_loopback_without_token
+        warn_if_non_loopback_without_token()
+        try:
+            from backend.core.secret_store import migrate_plaintext_secrets_on_startup
+            migrate_plaintext_secrets_on_startup()
+        except Exception:  # noqa: BLE001
+            logger.warning("启动期 API Key 加密迁移跳过")
         
         # 确保数据库表已创建
         Base.metadata.create_all(bind=engine)

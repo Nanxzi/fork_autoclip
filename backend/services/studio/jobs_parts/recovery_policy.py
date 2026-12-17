@@ -143,6 +143,8 @@ class AnalysisRecoveryPolicy:
     # Visual -> Subtitle route fallback
     visual_to_subtitle_user_error_codes: frozenset[str] = frozenset({
         'vision_unsupported',
+        'vision_unavailable',
+        'vision_unavailable_subtitle_fallback',
         'rate_limited',
         'model_timeout',
         'timeout',
@@ -181,6 +183,21 @@ class AnalysisRecoveryPolicy:
         'model_timeout',
         'connection',
     })
+
+    def is_hard_stop(self, error: BaseException) -> bool:
+        """True for control-flow stops and auth/permission/quota/billing/config errors that must never be swallowed."""
+        if _is_control_flow_stop(error):
+            return True
+        sig = extract_error_signals(error)
+        if sig.http_status in self.hard_stop_http_statuses:
+            return True
+        if (
+            sig.direct_code in self.subtitle_analyze_non_rescuable_codes
+            or sig.upstream_code in self.subtitle_analyze_non_rescuable_codes
+            or sig.studio_code in self.subtitle_analyze_non_rescuable_codes
+        ):
+            return True
+        return _is_hard_stop_upstream_error(error)
 
     def can_rescue_subtitle_analyze(self, error: BaseException) -> bool:
         """True when a subtitle-route ANALYZE/HIGHLIGHT/PRODUCTION failure is a transient/upstream
@@ -449,6 +466,10 @@ def _build_visual_local_quick_cut_drafts(project_id: str, video, prefs, plan: di
             'origin': 'local_quick_cut',
             'fallback_origin': 'local_quick_cut',
         })
+    if drafts and isinstance(plan, dict):
+        if not plan.get('degrade_reason'):
+            plan['degrade_reason'] = 'visual_local_quick_cut_fallback'
+        plan['fallback_origin'] = 'local_quick_cut'
     return drafts
 
 
@@ -490,10 +511,15 @@ def _salvage_srt_local_quick_cut_drafts(
                 raise
             logger.debug('local_quick_cut SRT rescue skipped on %s (%s): %s', project_id, reason, fb_exc)
 
+    had_prior_degrade = bool(isinstance(plan, dict) and plan.get('degrade_reason'))
     if not drafts and source_duration >= 6.0:
         drafts = _build_visual_local_quick_cut_drafts(project_id, video, prefs, plan)
 
     if drafts:
+        if isinstance(plan, dict):
+            if not had_prior_degrade:
+                plan['degrade_reason'] = 'subtitle_local_quick_cut_fallback'
+            plan['fallback_origin'] = 'local_quick_cut'
         logger.warning(
             'Subtitle route salvaged %d local_quick_cut draft(s) on %s (reason=%s)',
             len(drafts),
