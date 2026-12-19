@@ -3,6 +3,7 @@ import { getLocale, t } from '../../i18n'
 import { isBuiltinTemplate, type EditingStyle } from './editingStyle'
 import { CATEGORY_ORDER, COPY, itemCategory } from './editingStyleCatalogUtils'
 import {
+  importTemplateArchive,
   installRemoteTemplate,
   resolveLocalizedCopy,
   syncTemplateCatalog,
@@ -24,6 +25,7 @@ export function useEditingStyleCatalog({
 }) {
   const { items: catalogItems, installed, remote } = useTemplateCatalog()
   const [syncing, setSyncing] = useState(false)
+  const [importing, setImporting] = useState(false)
   const [installingId, setInstallingId] = useState<string | null>(null)
   const [catalogError, setCatalogError] = useState<string | null>(null)
   const [activeCategory, setActiveCategory] = useState<string>('all')
@@ -153,10 +155,25 @@ export function useEditingStyleCatalog({
     }
   }
 
+  const onImportPack = async (file: File) => {
+    if (importing || disabled) return
+    setImporting(true)
+    setCatalogError(null)
+    try {
+      const result = await importTemplateArchive(file)
+      if (result.installed) onChoose(result.installed, 'mouse')
+    } catch (err) {
+      setCatalogError(err instanceof Error && err.message ? err.message : t('editing_style.install_failed'))
+    } finally {
+      setImporting(false)
+    }
+  }
+
   return {
     installed,
     remote,
     syncing,
+    importing,
     installingId,
     catalogError,
     activeCategory,
@@ -185,5 +202,6 @@ export function useEditingStyleCatalog({
     onSyncCatalog,
     onInstallRemote,
     onUninstall,
+    onImportPack,
   }
 }

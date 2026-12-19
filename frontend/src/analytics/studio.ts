@@ -124,7 +124,7 @@ export function trackLegacyEntry(properties: Record<string, unknown>, assigned: 
 }
 
 /** Enum/boolean summary of one output variant for delivery events; never titles, captions or names. */
-export type VariantProperties = { strategy_id?: string; template?: string; packaging_style?: string; framing?: string; artifact_type?: 'video' | 'publish_kit' | 'combined' | 'cover_3x4'; outro_applied?: boolean; recommended_template?: string; accepted_recommendation?: boolean }
+export type VariantProperties = { strategy_id?: string; template?: string; packaging_style?: string; framing?: string; artifact_type?: 'video' | 'publish_kit' | 'combined' | 'cover_3x4'; outro_applied?: boolean; recommended_template?: string; accepted_recommendation?: boolean; matcher_version?: 'v1' | 'v2'; candidate_rank?: number; collection?: string; archetype?: string }
 
 /** Share intent only: which enum target, never the caption, title or link text. */
 export function trackOutputShare(projectId: string, properties: { share_target: 'copy_caption' | 'use_case_discussion' | 'copy_and_save' | 'github_star' | 'creator_launcher' } & VariantProperties) {
@@ -218,10 +218,11 @@ export function studioImportProperties(body: FormData): Record<string, unknown> 
   const material_origin = obsCaptureId ? 'obs' : 'user'
   const supplied = body.get?.('flow_id')
   const flow_id = typeof supplied === 'string' && /^t-[a-z0-9-]{10,100}$/.test(supplied) ? supplied : telemetryId()
+  const TEMPLATE_SLUG_RE = /^[a-z][a-z0-9_-]{1,63}$/
   const chosen = body.get?.('html_template')
-  const template = typeof chosen === 'string' && (chosen === 'classic' || /^[a-z][a-z0-9_-]{1,31}$/.test(chosen)) ? chosen : undefined
+  const template = typeof chosen === 'string' && (chosen === 'classic' || TEMPLATE_SLUG_RE.test(chosen)) ? chosen : undefined
   const recommendedRaw = body.get?.('recommended_template')
-  const recommended_template = recommendedRaw === 'editorial' || recommendedRaw === 'street' || recommendedRaw === 'classic' ? recommendedRaw : undefined
+  const recommended_template = typeof recommendedRaw === 'string' && (recommendedRaw === 'classic' || TEMPLATE_SLUG_RE.test(recommendedRaw)) ? recommendedRaw : undefined
   return { material_origin, flow_id, source_type, replay_source, has_subtitle: !!body.get?.('subtitle'), goal: body.get?.('goal'), aspect: body.get?.('aspect') || 'auto', portrait_style: body.get?.('portrait_style') || 'auto', template, recommended_template, accepted_recommendation: template && recommended_template ? template === recommended_template : undefined, platform_count: Array.from(body.entries?.() || []).filter(([key]) => key === 'platforms').length,
     // Omitted means the backend's saved preference: do not claim it is enabled.
     brand_outro_enabled: body.get?.('brand_outro_enabled') === 'true' ? true : body.get?.('brand_outro_enabled') === 'false' ? false : undefined }
@@ -368,4 +369,90 @@ export function trackImportPreviewShown(properties: {
   has_platform_subtitle: boolean
 }) {
   captureBusinessEvent('import_preview_shown', safeStudioProperties(properties))
+}
+
+/** v1.8.0 K-Factor: user exported a share card, wrapped link, or comment copy. */
+export function trackShareCardExported(properties: {
+  kind: 'clip_card_png' | 'clip_card_mp4' | 'wrapped_link' | 'wrapped_png' | 'comment_copy'
+  with_return_qr: boolean
+  template_id?: string | null
+}) {
+  const payload: Properties = {
+    kind: properties.kind,
+    with_return_qr: Boolean(properties.with_return_qr),
+  }
+  if (typeof properties.template_id === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(properties.template_id)) {
+    payload.template_id = properties.template_id
+  }
+  captureBusinessEvent('share_card_exported', payload)
+}
+
+/** v1.8.0 K-Factor: user activated a template via autoclip://style/<id> or query deep link. */
+export function trackDeeplinkStyleActivated(properties: {
+  template_id: string
+  auto_installed: boolean
+  source: 'protocol' | 'query'
+}) {
+  if (!/^[a-z][a-z0-9_-]{0,63}$/.test(properties.template_id)) return
+  captureBusinessEvent('deeplink_style_activated', {
+    template_id: properties.template_id,
+    auto_installed: Boolean(properties.auto_installed),
+    source: properties.source,
+  })
+}
+
+/** v1.8.0 Scheme A: user started zero-key <=30s local preview of their own video. */
+export function trackStudioLocalPreviewStarted(properties: {
+  template_id: string
+  source: 'setup_modal' | 'import_blocked_card' | 'welcome_drop'
+  has_subtitle_file: boolean
+}) {
+  const payload: Properties = {
+    source: properties.source,
+    has_subtitle_file: Boolean(properties.has_subtitle_file),
+  }
+  if (/^[a-z][a-z0-9_-]{0,63}$/.test(properties.template_id)) {
+    payload.template_id = properties.template_id
+  }
+  captureBusinessEvent('studio_local_preview_started', payload)
+}
+
+/** v1.8.0 Scheme A: zero-key local preview finished or failed. */
+export function trackStudioLocalPreviewCompleted(properties: {
+  outcome: 'completed' | 'failed'
+  template_id: string
+  subtitle_mode: 'provided' | 'local_asr' | 'none'
+  fallback_used: boolean
+  duration_ms?: number
+  error_code?: string
+}) {
+  const payload: Properties = {
+    outcome: properties.outcome,
+    subtitle_mode: properties.subtitle_mode,
+    fallback_used: Boolean(properties.fallback_used),
+  }
+  if (/^[a-z][a-z0-9_-]{0,63}$/.test(properties.template_id)) {
+    payload.template_id = properties.template_id
+  }
+  if (typeof properties.duration_ms === 'number' && Number.isFinite(properties.duration_ms) && properties.duration_ms >= 0) {
+    payload.duration_ms = Math.round(properties.duration_ms)
+  }
+  if (properties.error_code && /^[a-z0-9_]{1,40}$/.test(properties.error_code)) {
+    payload.error_code = properties.error_code
+  }
+  captureBusinessEvent('studio_local_preview_completed', payload)
+}
+
+/** v1.8.0 Scheme A: user clicked Configure API Key CTA after viewing their own video preview. */
+export function trackStudioLocalPreviewSetupClicked(properties: {
+  template_id?: string | null
+  source: 'screening_modal' | 'import_blocked_card'
+}) {
+  const payload: Properties = {
+    source: properties.source,
+  }
+  if (typeof properties.template_id === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(properties.template_id)) {
+    payload.template_id = properties.template_id
+  }
+  captureBusinessEvent('studio_local_preview_setup_clicked', payload)
 }

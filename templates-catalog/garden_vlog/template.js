@@ -1,74 +1,38 @@
 (function () {
   'use strict';
-  var state = {};
-  var root = document.getElementById('stage');
-  var K = window.ACSvgKit;
-  var SANS = K.SANS, POSTER = K.POSTER, SERIF = K.SERIF, SCRIPT = K.SCRIPT, HAND = K.HAND;
-  var esc = K.esc, clamp01 = K.clamp01, easeOutQuint = K.easeOutQuint, easeOutCubic = K.easeOutCubic, spring = K.spring, measureW = K.measureW, cueText = K.cueText, wrapLines = K.wrapLines;
-  function pickFocalIndex(w) { return K.pickFocalIndex(w, { this: 1, just: 1 }); }
-  function momentIndex(t) { return K.momentIndex(state, t, false); }
-
-  window.setData = function (fill) { state = fill || {}; };
-
-  window.renderFrame = function (tSeconds) {
-    var t = Number(tSeconds) || 0;
-    var lang = state.audience_language || 'en';
-    var moment = window.ACTemplate ? window.ACTemplate.momentAt(state, t) : null;
-    var raw = cueText(moment, lang);
-    var mIdx = momentIndex(t);
-
-    var svg = '<defs>'
-      + '<filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#000" flood-opacity="0.45"/></filter>'
-      + '</defs>';
-
-    var capD = '';
-    if (raw) {
-      var mStart = (moment && (moment.t0 != null ? moment.t0 : moment.start)) || 0;
-      var mAge = Math.max(0, t - mStart);
-      var words = raw.toLowerCase().split(/\s+/).filter(Boolean);
-      var p1 = easeOutQuint(mAge / 0.24);
-      var p2 = spring(Math.max(0, mAge - 0.10), 0.28);
-      // Gentle organic hand-drawn jitter (deterministic sine, zero Math.random!)
-      var jRot = Math.sin(t * 7.5 + mIdx) * 1.4;
-      var jDy = Math.cos(t * 6.0 + mIdx) * 2.2;
-
-      // Alternate between (A) solid top + hollow bubbly word below, and (B) full hollow bubbly line — exact #01 rhythm!
-      var isAllHollow = (mIdx % 2 === 1);
-      if (!isAllHollow && words.length >= 2) {
-        var topPhrase = words.slice(0, Math.max(1, words.length - 1)).join(' ');
-        var hollowWord = words[words.length - 1];
-        var szTop = 82;
-        var wtTop = measureW(topPhrase, szTop, 700, SANS);
-        if (wtTop > 900) szTop = Math.max(52, Math.floor((szTop * 900) / wtTop));
-
-        svg += '<g transform="translate(540,' + (248 + (1 - p1) * 16).toFixed(1) + ')" opacity="' + p1.toFixed(2) + '" filter="url(#sh)">'
-          + '<text x="0" y="0" text-anchor="middle" font-family="' + SANS + '" font-size="' + szTop + '" font-weight="700" letter-spacing="-1.5" fill="#FFFFFF">' + esc(topPhrase) + '</text></g>';
-
-        var szH = 104;
-        var wh = measureW(hollowWord, szH, 700, SANS);
-        if (wh > 840) szH = Math.max(66, Math.floor((szH * 840) / wh));
-        var scH = 0.80 + 0.20 * p2;
-        svg += '<g transform="translate(540,' + (348 + jDy).toFixed(1) + ') rotate(' + jRot.toFixed(2) + ') scale(' + scH.toFixed(3) + ')" opacity="' + easeOutCubic(Math.max(0, mAge - 0.08) / 0.16).toFixed(2) + '" filter="url(#sh)">'
-          + '<text x="0" y="0" text-anchor="middle" font-family="' + SANS + '" font-size="' + szH + '" font-weight="700" letter-spacing="2" fill="rgba(255,255,255,0.08)" stroke="#FFFFFF" stroke-width="3.6" stroke-linejoin="round">' + esc(hollowWord) + '</text>'
-          + '<path d="M ' + (Math.round(wh/2) + 22) + ' -58 l 8 -14 M ' + (Math.round(wh/2) + 34) + ' -38 l 14 -6 M ' + (-Math.round(wh/2) - 24) + ' -52 l -10 -12" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" fill="none"/>'
-          + '</g>';
-        capD = 'MIX:' + topPhrase + '/' + hollowWord + '@' + Math.round(scH * 30) + ':' + Math.round(jRot * 5);
-      } else {
-        var line = words.join(' ');
-        var szA = 96;
-        var wa = measureW(line, szA, 700, SANS);
-        if (wa > 900) szA = Math.max(58, Math.floor((szA * 900) / wa));
-        var scA = 0.84 + 0.16 * spring(mAge, 0.26);
-        svg += '<g transform="translate(540,' + (286 + jDy).toFixed(1) + ') rotate(' + jRot.toFixed(2) + ') scale(' + scA.toFixed(3) + ')" opacity="' + p1.toFixed(2) + '" filter="url(#sh)">'
-          + '<text x="0" y="0" text-anchor="middle" font-family="' + SANS + '" font-size="' + szA + '" font-weight="700" letter-spacing="2" fill="rgba(255,255,255,0.08)" stroke="#FFFFFF" stroke-width="3.6" stroke-linejoin="round">' + esc(line) + '</text>'
-          + '<path d="M ' + (-Math.round(wa/2) - 18) + ' -52 q 6 -12 16 -8 M ' + (Math.round(wa/2) + 18) + ' -48 l 10 -10 M ' + (Math.round(wa/2) + 24) + ' -28 l 12 -2" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" fill="none"/>'
-          + '</g>';
-        capD = 'HOL:' + line + '@' + Math.round(scA * 30) + ':' + Math.round(jRot * 5);
-      }
+  var K = window.ACSvgKit, T = window.ACType, caption = window.ACWordBlock;
+  var ink = '#203E35', pop = '#FF7255';
+  function draw(f) {
+    var svg = '';
+    if (f.title.length && f.t < 3.7) {
+      var p = K.easeOutCubic(f.t/.85);
+      svg += '<g transform="translate(516 316) rotate(-7)" opacity="' + K.clamp01((3.7-f.t)/.48) + '">' +
+        '<g style="paint-order:stroke;stroke:#FFFAE7;stroke-width:24;stroke-linejoin:round">' +
+        T.line(f.title.join(' '), 0, 0, 154, ink, 690, K.HAND, 700, 'middle') + '</g>' +
+        '<path d="M-241 40 Q-96 16 227 48 Q225 53 70 67" pathLength="1" stroke-dasharray="' + p + ' 1" fill="none" stroke="' + pop + '" stroke-linecap="round" stroke-width="13"/>' +
+        '<path d="M274 -53Q238 -165 303 -136Q332 -224 371 -177Q395 -135 274 -53Z" fill="' + pop + '" stroke="#FFFCE5" stroke-width="9" transform="rotate(' + (9*Math.sin(5*f.t)) + ' 314 -112)"/></g>';
     }
+    if (!f.main) return svg;
+    var p0 = K.easeOutQuint(f.age/.36);
+    var size = /[\u3400-\u9fff]/.test(f.main) ? 68 : 92;
+    var a = caption(f.main, 'primary', 530, 1408, 795, size, 100, ink, K.HAND, 700, 'middle');
+    var b = caption(f.source, 'source', 530, a.next+3, 785, 45, 56, '#584438', K.SANS, 600, 'middle');
+    var bottom = b.next - (f.source ? 0 : 35);
+    var paper = 'M69 1278l79 6 65 -7 151 7 88 -8 107 6 205 -5 154 8 95 -5v' +
+      (bottom-1270) + 'l-56 -4 -102 10 -145 -9 -142 6 -134 -9 -123 9 -151 -7 -91 6Z';
+    return svg + '<g transform="translate(0 ' + (35*(1-p0)) + ')"><g transform="rotate(-2 540 1410)">' +
+      '<path d="' + paper + '" fill="#292117" opacity=".3" transform="translate(5 13)"/>' +
+      '<path d="' + paper + '" fill="#FFF9E9"/>' +
+      '<path d="M97 1294l146 -70 20 52 -138 70Z" fill="#FF9772" opacity=".9"/>' +
+      '<path d="M914 1319l18 -42m6 58 39 -31m-36 59 44 -4" stroke="' + pop + '" stroke-width="11" fill="none" stroke-linecap="round"/>' +
+      '</g>' + a.svg + b.svg + '</g>';
+  }
 
-    K.renderSvg(root, svg);
-    return capD || 'IDLE';
+  var renderer = T.create(draw);
+  window.setData = renderer.setData;
+  window.renderFrame = renderer.renderFrame;
+  window.occupiedRects = function () {
+    return [{slot: 'hook', x: 84, y: 110, w: 912, h: 480},
+      {slot: 'caption', x: 84, y: 1170, w: 912, h: 515}];
   };
-  window.occupiedRects = function () { return [{ slot: 'caption', x: 80, y: 170, w: 920, h: 220 }]; };
 })();

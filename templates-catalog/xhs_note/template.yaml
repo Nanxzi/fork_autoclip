@@ -18,8 +18,8 @@ base:
 overlay:
   entry: index.html
   slots:
-    hook: {top: 210, alt_top: 210}
-    subtitle: {top: 1340, max_rows: 2}
+    hook: {top: 155, alt_top: 155}
+    subtitle: {top: 1360, max_rows: 2}
   safe_area: xiaohongshu
   limits: {emphasis_gap_s: 3.0}
 fields:
@@ -28,21 +28,21 @@ fields:
 audio: {bgm: none}
 cover: {layout: xhs_note_3x4, from_overlay: true}
 caption_layout:
-  font_px: 34
-  inset_px: 110
-  source_limit: 56
+  font_px: 33
+  inset_px: 124
+  source_limit: 38
   paging_mode: phrase
-  bilingual_align: per_cue
+  bilingual_align: synced
   strip_speaker_prefix: true
   en_key_propagates: false
   burn_cover_title: true
   keep_punctuation: true
 meta:
-  desc: {zh: 暖米白便签卡片 + 荧光黄重点标亮，适合小红书知识干货切片, en: Warm paper note card with highlighter accents for Xiaohongshu knowledge clips}
+  desc: {zh: "试用手卡以钴蓝圈注突出标题，横屏保留实物全貌", en: "A wide product shot with a cobalt pen annotation and a two-track field note"}
   tags: [xiaohongshu, knowledge, note, bilingual]
   category: interview
   order: 55
-  package_version: "1.0.0"
+  package_version: "1.2.0"
   author: AutoClip
   preview_layout: fit
 qa: {}

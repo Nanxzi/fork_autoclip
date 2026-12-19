@@ -512,6 +512,21 @@
       "wechat_channels",
       "kuaishou",
       "multi"
+    ],
+    "share_card_kind": [
+      "clip_card_png",
+      "clip_card_mp4",
+      "wrapped_link",
+      "wrapped_png",
+      "comment_copy"
+    ],
+    "deeplink_source": [
+      "protocol",
+      "query"
+    ],
+    "matcher_version": [
+      "v1",
+      "v2"
     ]
   },
   "attribution": {
@@ -1423,7 +1438,35 @@
       "domain": "studio",
       "required": [
         "outcome"
-      ]
+      ],
+      "optional_properties": {
+        "matcher_version": {
+          "type": "string",
+          "enum": "matcher_version"
+        },
+        "candidate_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string"
+        },
+        "archetype": {
+          "type": "string"
+        },
+        "accepted_recommendation": {
+          "type": "boolean"
+        },
+        "recommended_template": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        }
+      },
+      "enums": {
+        "matcher_version": "matcher_version"
+      }
     },
     "studio_download_requested": {
       "status": "core",
@@ -1437,7 +1480,35 @@
       "domain": "studio",
       "required": [
         "download_mode"
-      ]
+      ],
+      "optional_properties": {
+        "matcher_version": {
+          "type": "string",
+          "enum": "matcher_version"
+        },
+        "candidate_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string"
+        },
+        "archetype": {
+          "type": "string"
+        },
+        "accepted_recommendation": {
+          "type": "boolean"
+        },
+        "recommended_template": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        }
+      },
+      "enums": {
+        "matcher_version": "matcher_version"
+      }
     },
     "studio_download_failed": {
       "status": "core",
@@ -1452,15 +1523,99 @@
     },
     "studio_template_overridden": {
       "status": "keep",
-      "domain": "studio"
+      "domain": "studio",
+      "optional_properties": {
+        "matcher_version": {
+          "type": "string",
+          "enum": "matcher_version"
+        },
+        "candidate_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string"
+        },
+        "archetype": {
+          "type": "string"
+        },
+        "accepted_recommendation": {
+          "type": "boolean"
+        },
+        "recommended_template": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        }
+      },
+      "enums": {
+        "matcher_version": "matcher_version"
+      }
     },
     "studio_template_picker_shown": {
       "status": "keep",
-      "domain": "studio"
+      "domain": "studio",
+      "optional_properties": {
+        "matcher_version": {
+          "type": "string",
+          "enum": "matcher_version"
+        },
+        "candidate_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string"
+        },
+        "archetype": {
+          "type": "string"
+        },
+        "accepted_recommendation": {
+          "type": "boolean"
+        },
+        "recommended_template": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        }
+      },
+      "enums": {
+        "matcher_version": "matcher_version"
+      }
     },
     "studio_template_preview_played": {
       "status": "keep",
-      "domain": "studio"
+      "domain": "studio",
+      "optional_properties": {
+        "matcher_version": {
+          "type": "string",
+          "enum": "matcher_version"
+        },
+        "candidate_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string"
+        },
+        "archetype": {
+          "type": "string"
+        },
+        "accepted_recommendation": {
+          "type": "boolean"
+        },
+        "recommended_template": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        }
+      },
+      "enums": {
+        "matcher_version": "matcher_version"
+      }
     },
     "studio_template_preview_failed": {
       "status": "keep",
@@ -1472,7 +1627,35 @@
     },
     "studio_template_render_finished": {
       "status": "keep",
-      "domain": "studio"
+      "domain": "studio",
+      "optional_properties": {
+        "matcher_version": {
+          "type": "string",
+          "enum": "matcher_version"
+        },
+        "candidate_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string"
+        },
+        "archetype": {
+          "type": "string"
+        },
+        "accepted_recommendation": {
+          "type": "boolean"
+        },
+        "recommended_template": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        }
+      },
+      "enums": {
+        "matcher_version": "matcher_version"
+      }
     },
     "studio_template_clone_started": {
       "status": "keep",
@@ -1800,6 +1983,132 @@
           "description": "Number of new draft versions created in a batch.",
           "format": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "share_card_exported": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "kind",
+        "with_return_qr"
+      ],
+      "enums": {
+        "kind": "share_card_kind"
+      },
+      "allow": [
+        "kind",
+        "with_return_qr",
+        "template_id"
+      ]
+    },
+    "deeplink_style_activated": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "template_id",
+        "auto_installed",
+        "source"
+      ],
+      "enums": {
+        "source": "deeplink_source"
+      },
+      "allow": [
+        "template_id",
+        "auto_installed",
+        "source"
+      ]
+    },
+    "studio_local_preview_started": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "source",
+        "has_subtitle_file"
+      ],
+      "properties": {
+        "template_id": {
+          "type": "string",
+          "description": "Selected template slug for zero-key <=30s local preview."
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "setup_modal",
+            "import_blocked_card",
+            "welcome_drop"
+          ],
+          "description": "Entry surface used to trigger own-video local preview."
+        },
+        "has_subtitle_file": {
+          "type": "boolean",
+          "description": "True when user supplied an SRT file with their video."
+        }
+      }
+    },
+    "studio_local_preview_completed": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "outcome",
+        "subtitle_mode",
+        "fallback_used"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed"
+          ],
+          "description": "Terminal outcome of own-video local preview render."
+        },
+        "template_id": {
+          "type": "string",
+          "description": "Resolved template slug rendered."
+        },
+        "subtitle_mode": {
+          "type": "string",
+          "enum": [
+            "provided",
+            "local_asr",
+            "none"
+          ],
+          "description": "Subtitle source used during zero-key preview."
+        },
+        "fallback_used": {
+          "type": "boolean",
+          "description": "True when remote template fell back to built-in editorial."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "End-to-end preview wall-clock duration in ms."
+        },
+        "error_code": {
+          "type": "string",
+          "description": "Structured error code when outcome is failed."
+        }
+      }
+    },
+    "studio_local_preview_setup_clicked": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "template_id": {
+          "type": "string",
+          "description": "Template slug active when clicking Configure API Key."
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "screening_modal",
+            "import_blocked_card"
+          ],
+          "description": "Surface where Configure API Key CTA was clicked."
         }
       }
     }

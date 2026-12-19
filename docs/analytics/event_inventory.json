@@ -855,6 +855,26 @@
     "llm_provider_failover": {
       "status": "keep",
       "domain": "llm"
+    },
+    "share_card_exported": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "deeplink_style_activated": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_local_preview_started": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_local_preview_completed": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_local_preview_setup_clicked": {
+      "status": "keep",
+      "domain": "studio"
     }
   }
 }

@@ -4,11 +4,44 @@ from __future__ import annotations
 import base64
 import errno
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from backend.core.failure_codes import UserFacingError
+
+MIN_CLONE_DISK_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _existing_ancestor(path: Path) -> Path:
+    cur = Path(path)
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    return cur
+
+
+def check_clone_disk_space(target_dir: Path, *, min_bytes: int | None = None) -> None:
+    """Fail fast before Style Clone download or frame extraction when free disk space < 2 GB."""
+    required = MIN_CLONE_DISK_BYTES if min_bytes is None else int(min_bytes)
+    checked: set[Path] = set()
+    for candidate in (Path(target_dir), Path(tempfile.gettempdir())):
+        target = _existing_ancestor(candidate)
+        if target in checked:
+            continue
+        checked.add(target)
+        try:
+            free_bytes = int(shutil.disk_usage(target).free)
+        except OSError:
+            continue
+        if free_bytes < required:
+            free_mb = max(0, free_bytes // (1024 * 1024))
+            req_mb = max(1, required // (1024 * 1024))
+            raise UserFacingError(
+                f'磁盘可用空间不足（剩余约 {free_mb} MB，至少需要 {req_mb} MB），请清理磁盘空间后重试。',
+                code='disk',
+            )
 
 
 def _cl():
@@ -76,6 +109,7 @@ def _ffprobe_bin() -> str | None:
 def extract_reference_frames(video_path: Path, out_dir: Path, *, count: int = 6) -> list[Path]:
     """Extract up to ``count`` evenly-spaced JPEG keyframes from the first 15s of a video."""
     cl = _cl()
+    check_clone_disk_space(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ff = cl._ffmpeg_bin()
     # Probe duration (best-effort)
@@ -88,14 +122,17 @@ def extract_reference_frames(video_path: Path, out_dir: Path, *, count: int = 6)
                 text=True, encoding='utf-8', errors='replace', timeout=10,
             ).strip()
             val = float(raw)
-            if val > 0.4:
-                dur = min(val, 15.0)
+            if val > 0.0:
+                dur = max(0.2, min(val, 15.0))
         except Exception as exc:
             cl.logger.debug('ffprobe duration fallback in extract_reference_frames (%s: %s)', type(exc).__name__, exc)
+    if not video_path.is_file() or video_path.stat().st_size == 0:
+        raise UserFacingError('参考视频文件无法读取或为空，请更换本地 MP4 视频重试', code='extract_failed')
     frames: list[Path] = []
     step = dur / max(1, count + 1)
+    max_ts = max(0.0, dur - 0.05)
     for i in range(count):
-        ts = max(0.1, round((i + 1) * step, 2))
+        ts = min(max(0.0, round((i + 1) * step, 2)), max_ts)
         dest = out_dir / f'frame_{i + 1:02d}.jpg'
         try:
             proc = cl.subprocess.run(
@@ -107,8 +144,23 @@ def extract_reference_frames(video_path: Path, out_dir: Path, *, count: int = 6)
                 frames.append(dest)
         except (cl.subprocess.TimeoutExpired, OSError) as exc:
             if isinstance(exc, OSError) and getattr(exc, 'errno', None) in {errno.ENOSPC, errno.EDQUOT, errno.EROFS}:
-                raise UserFacingError('磁盘空间不足，请清理硬盘空间后重试') from None
+                raise UserFacingError('磁盘空间不足，请清理硬盘空间后重试', code='disk_full') from None
             cl.logger.warning('Reference frame extraction skipped at %.2fs (%s)', ts, type(exc).__name__)
+    # Fallback for ultra-short (<1s), odd-dimension, or rotated clips where seeked/scaled passes returned 0 frames.
+    if not frames:
+        fallback_dest = out_dir / 'frame_01.jpg'
+        try:
+            proc = cl.subprocess.run(
+                [ff, '-y', '-hide_banner', '-loglevel', 'error', '-ss', '0', '-i', str(video_path),
+                 '-vframes', '1', '-q:v', '4', str(fallback_dest)],
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+            )
+            if proc.returncode == 0 and fallback_dest.is_file() and fallback_dest.stat().st_size > 0:
+                frames.append(fallback_dest)
+        except (cl.subprocess.TimeoutExpired, OSError) as exc:
+            if isinstance(exc, OSError) and getattr(exc, 'errno', None) in {errno.ENOSPC, errno.EDQUOT, errno.EROFS}:
+                raise UserFacingError('磁盘空间不足，请清理硬盘空间后重试', code='disk_full') from None
+            cl.logger.warning('Reference frame 0s fallback failed (%s)', type(exc).__name__)
     return frames
 
 
@@ -138,13 +190,19 @@ def validate_public_reference_url(url: str) -> str:
     cleaned = (url or '').strip()
     if not cleaned:
         raise UserFacingError('参考视频链接不能为空', code='validation')
-    parsed = urlparse(cleaned)
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned):
+        raise UserFacingError('参考视频链接包含非法空白或控制字符，请检查后重试', code='validation')
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise UserFacingError('仅支持公开 HTTPS 参考视频链接', code='validation') from None
     host = (parsed.hostname or '').strip().lower().rstrip('.')
     if (
         parsed.scheme != 'https'
         or parsed.username
         or parsed.password
-        or parsed.port not in (None, 443)
+        or port not in (None, 443)
         or not host
         or '.' not in host
         or host == 'localhost'
@@ -195,6 +253,7 @@ def validate_public_reference_url(url: str) -> str:
 
 def resolve_and_validate_reference_url(url: str, *, max_hops: int = 5) -> str:
     """Validate initial URL and every HTTP redirect hop (prevents 301/302 SSRF bypass)."""
+    import http.client
     import urllib.error
     import urllib.request
     from urllib.parse import urljoin
@@ -226,6 +285,8 @@ def resolve_and_validate_reference_url(url: str, *, max_hops: int = 5) -> str:
             status, location = _probe(current, 'HEAD')
             if status in (403, 405, 501) and not location:
                 status, location = _probe(current, 'GET')
+        except (http.client.HTTPException, ValueError):
+            raise UserFacingError('参考视频链接格式无效，请粘贴完整的公开 HTTPS 视频链接', code='validation') from None
         except OSError:
             # Offline/test environments or sites rejecting lightweight probes fall back to the validated URL.
             return current
@@ -239,6 +300,7 @@ def resolve_and_validate_reference_url(url: str, *, max_hops: int = 5) -> str:
 
 
 def download_reference_url(url: str, out_dir: Path) -> Path:
+    check_clone_disk_space(out_dir)
     """Download a short reference clip (<=20s, <=50MB) via yt-dlp with proxy/client recovery."""
     cl = _cl()
     url = resolve_and_validate_reference_url(url)
@@ -580,36 +642,49 @@ def infer_blueprint(
     if frames:
         from .geometry import calibrate_caption, calibrate_colors
 
-        bp = calibrate_colors(bp, frames, samples)
-        if 'caption_px' in raw:
-            bp = calibrate_caption(bp, frames)
-        bp = match_letters(bp, frames, samples)
+        try:
+            bp = calibrate_colors(bp, frames, samples)
+            if 'caption_px' in raw:
+                bp = calibrate_caption(bp, frames)
+            bp = match_letters(bp, frames, samples)
+        except Exception as cal_exc:
+            cl.logger.warning('Style cloner local calibration skipped (%s: %s)', type(cal_exc).__name__, cal_exc)
     from .rhythm import enrich, heading_outline, recurring_heading
-    spec = enrich(bp.resolved_caption_spec(), bp, frames, samples, weight, rhythm if sheet else None, sheet)
+    try:
+        spec = enrich(bp.resolved_caption_spec(), bp, frames, samples, weight, rhythm if sheet else None, sheet)
+    except Exception as enrich_exc:
+        cl.logger.warning('Style cloner rhythm enrich skipped (%s: %s)', type(enrich_exc).__name__, enrich_exc)
+        spec = bp.resolved_caption_spec()
     if italic is True:
         spec = spec.model_copy(update={'font': spec.font.model_copy(update={'italic': True})})
     if bp.layers and frames:
-        observed = frames[:5] if sheet else frames
-        layers = [heading_outline(layer, observed) for layer in bp.layers if recurring_heading(layer, observed)]
-        if any(layer.role == 'title' for layer in bp.layers) and not any(layer.role == 'title' for layer in layers):
-            bp = bp.model_copy(update={'layers': [], 'header_style': 'none'})
-        else:
-            # Adjacent labels in a shared lower third can fall just outside
-            # the high-confidence part of the plate measurement.
-            title = next((l for l in layers if l.role == 'title' and l.plate), None)
-            if title:
-                layers = [
-                    l.model_copy(update={'plate': title.plate})
-                    if l.role == 'kicker' and not l.plate and l.color == title.color
-                    and abs(l.y-title.y) < .065 and l.align == title.align else l
-                    for l in layers
-                ]
-            bp = bp.model_copy(update={'layers': layers})
+        try:
+            observed = frames[:5] if sheet else frames
+            layers = [heading_outline(layer, observed) for layer in bp.layers if recurring_heading(layer, observed)]
+            if any(layer.role == 'title' for layer in bp.layers) and not any(layer.role == 'title' for layer in layers):
+                bp = bp.model_copy(update={'layers': [], 'header_style': 'none'})
+            else:
+                # Adjacent labels in a shared lower third can fall just outside
+                # the high-confidence part of the plate measurement.
+                title = next((l for l in layers if l.role == 'title' and l.plate), None)
+                if title:
+                    layers = [
+                        l.model_copy(update={'plate': title.plate})
+                        if l.role == 'kicker' and not l.plate and l.color == title.color
+                        and abs(l.y-title.y) < .065 and l.align == title.align else l
+                        for l in layers
+                    ]
+                bp = bp.model_copy(update={'layers': layers})
+        except Exception as layer_exc:
+            cl.logger.warning('Style cloner layer calibration skipped (%s: %s)', type(layer_exc).__name__, layer_exc)
     if reference_video and frames:
         from .reference_motion import analyze
-        curve = analyze(reference_video, frames, samples, bp)
-        if curve:
-            spec = spec.model_copy(update={'motion': spec.motion.model_copy(update={'curve': curve})})
+        try:
+            curve = analyze(reference_video, frames, samples, bp)
+            if curve:
+                spec = spec.model_copy(update={'motion': spec.motion.model_copy(update={'curve': curve})})
+        except Exception as motion_exc:
+            cl.logger.warning('Style cloner reference motion analysis skipped (%s: %s)', type(motion_exc).__name__, motion_exc)
     if sheet:
         from .rhythm import type_events
         events = type_events(rhythm)

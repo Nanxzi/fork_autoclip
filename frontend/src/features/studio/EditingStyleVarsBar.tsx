@@ -1,5 +1,5 @@
 import { t } from '../../i18n'
-import { exportTemplateUrl, updateTemplateVars, type TemplateCatalogItem } from './templateCatalogClient'
+import { exportStylePackUrl, updateTemplateVars, type TemplateCatalogItem } from './templateCatalogClient'
 
 interface EditingStyleVarsBarProps {
   item: TemplateCatalogItem | undefined
@@ -15,7 +15,7 @@ export default function EditingStyleVarsBar({
   onUninstall,
 }: EditingStyleVarsBarProps) {
   const vars = item?.variables || []
-  if (!item || (!vars.length && item.source !== 'installed')) return null
+  if (!item) return null
   const cur = item.user_vars || {}
   const accent = String(cur.accent_color || vars.find(v => v.key === 'accent_color')?.default || '#FFE548').toUpperCase()
   const fontScale = String(cur.font_scale || vars.find(v => v.key === 'font_scale')?.default || 'M')
@@ -88,23 +88,21 @@ export default function EditingStyleVarsBar({
           </button>
         </div>
       ) : null}
-      {item.source === 'installed' ? (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
-          <a className="ac-clone-pill" style={{ height: 26, fontSize: 11.5, textDecoration: 'none' }} href={exportTemplateUrl(item.id)} download>
-            {t('editing_style.export')}
-          </a>
-          {item.removable ? (
-            <button
-              type="button"
-              className="ac-clone-pill"
-              style={{ height: 26, fontSize: 11.5 }}
-              onClick={() => void onUninstall(item.id)}
-            >
-              {t('editing_style.uninstall')}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
+        <a className="ac-clone-pill" style={{ height: 26, fontSize: 11.5, textDecoration: 'none' }} href={exportStylePackUrl(item.id)} download={`${item.id}.autoclip-style.zip`}>
+          {t('editing_style.export_pack')}
+        </a>
+        {item.source === 'installed' && item.removable ? (
+          <button
+            type="button"
+            className="ac-clone-pill"
+            style={{ height: 26, fontSize: 11.5 }}
+            onClick={() => void onUninstall(item.id)}
+          >
+            {t('editing_style.uninstall')}
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }

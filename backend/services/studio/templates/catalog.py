@@ -18,6 +18,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -27,6 +28,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal
@@ -49,7 +51,7 @@ CATALOG_TIMEOUT_SEC = 12.0
 CATALOG_PRIMARY_TIMEOUT_SEC = 6.0
 ARCHIVE_PRIMARY_TIMEOUT_SEC = 8.0
 ARCHIVE_TIMEOUT_SEC = 30.0
-MAX_CATALOG_BYTES = 2 * 1024 * 1024
+MAX_CATALOG_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 15 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 30 * 1024 * 1024
 PREVIEW_ASSET_NAMES = ('poster.webp', 'preview.mp4', 'preview.webm')
@@ -116,6 +118,9 @@ class CatalogEntry(BaseModel):
     poster_url: str | None = Field(default=None, max_length=2048)
     preview_mp4_url: str | None = Field(default=None, max_length=2048)
     preview_webm_url: str | None = Field(default=None, max_length=2048)
+    collection: str | None = Field(default=None, max_length=64)
+    archetype: str | None = Field(default=None, max_length=64)
+    match_profile: dict | None = None
 
     @field_validator('id')
     @classmethod
@@ -185,17 +190,50 @@ def _cache_path(user_root: Path | None = None) -> Path:
     return base / '.catalog-cache.json'
 
 
+_catalog_mem_lock = threading.RLock()
+_catalog_mem_cache: dict[str, tuple[int, int, CatalogManifest, dict]] = {}
+_template_locks_guard = threading.Lock()
+_template_locks: dict[str, threading.RLock] = {}
+_catalog_sync_lock = threading.RLock()
+
+
+def template_write_lock(template_id: str) -> threading.RLock:
+    """Return a per-template reentrant lock to prevent Windows WinError 32 races."""
+    key = (template_id or '').strip().lower() or '__default__'
+    with _template_locks_guard:
+        lock = _template_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _template_locks[key] = lock
+        return lock
+
+
+def clear_catalog_memory_cache() -> None:
+    """Clear in-process catalog cache (used in tests)."""
+    with _catalog_mem_lock:
+        _catalog_mem_cache.clear()
+
+
 def read_cached_catalog(*, user_root: Path | None = None) -> tuple[CatalogManifest | None, dict]:
     path = _cache_path(user_root)
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return None, {}
+    cache_key = str(path.resolve())
+    with _catalog_mem_lock:
+        hit = _catalog_mem_cache.get(cache_key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2], dict(hit[3])
     try:
         raw = json.loads(path.read_text(encoding='utf-8'))
         manifest = CatalogManifest.model_validate(raw.get('manifest') or {})
         meta = {'etag': raw.get('etag', ''), 'fetched_at': float(raw.get('fetched_at') or 0)}
-        return manifest, meta
     except Exception:
         return None, {}
+    with _catalog_mem_lock:
+        _catalog_mem_cache[cache_key] = (st.st_mtime_ns, st.st_size, manifest, dict(meta))
+    return manifest, meta
 
 
 _cache_write_lock = threading.Lock()
@@ -233,10 +271,43 @@ def _open_with_proxy_fallback(req: urllib.request.Request, *, timeout: float):
         return direct_opener.open(req, timeout=timeout)
 
 
+def _safe_decompress_gzip(data: bytes, *, max_bytes: int) -> bytes:
+    """Safely gunzip payload with strict uncompressed byte cap to prevent zip-bombs."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out_chunks: list[bytes] = []
+    total = 0
+    chunk_size = 65536
+    view = memoryview(data)
+    try:
+        for offset in range(0, len(view), chunk_size):
+            remaining = max_bytes - total
+            piece = decompressor.decompress(view[offset:offset + chunk_size], remaining + 1)
+            total += len(piece)
+            if total > max_bytes or decompressor.unconsumed_tail:
+                raise TemplateCatalogError('远端模板文件超过体积上限')
+            if piece:
+                out_chunks.append(piece)
+        tail = decompressor.flush(max_bytes - total + 1)
+        total += len(tail)
+        if total > max_bytes:
+            raise TemplateCatalogError('远端模板文件超过体积上限')
+        if tail:
+            out_chunks.append(tail)
+    except zlib.error as error:
+        raise TemplateCatalogError('远端模板文件解压失败') from error
+    return b''.join(out_chunks)
+
+
 def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout: float = CATALOG_TIMEOUT_SEC, max_bytes: int = MAX_CATALOG_BYTES) -> tuple[int, bytes, dict[str, str]]:
     if not _allowed_url(url):
         raise TemplateCatalogError('模板目录地址不安全，仅支持 HTTPS')
-    req = urllib.request.Request(url, headers={'User-Agent': 'AutoClip-TemplateCatalog/1.0', **(headers or {})})
+    req_headers: dict[str, str] = {
+        'User-Agent': 'AutoClip-TemplateCatalog/1.0',
+        'Accept-Encoding': 'gzip',
+    }
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     try:
         with _open_with_proxy_fallback(req, timeout=timeout) as resp:
             chunks: list[bytes] = []
@@ -250,7 +321,11 @@ def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout: float
                     raise TemplateCatalogError('远端模板文件超过体积上限')
                 chunks.append(chunk)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return int(resp.status), b''.join(chunks), resp_headers
+            body = b''.join(chunks)
+            encodings = [e.strip().lower() for e in resp_headers.get('content-encoding', '').split(',') if e.strip()]
+            if 'gzip' in encodings and body:
+                body = _safe_decompress_gzip(body, max_bytes=max_bytes)
+            return int(resp.status), body, resp_headers
     except urllib.error.HTTPError as error:
         if error.code in (304, 404):
             return int(error.code), b'', {}
@@ -267,6 +342,25 @@ _bg_sync_running = False
 
 
 def sync_catalog(
+    *,
+    force: bool = False,
+    url: str | None = None,
+    urls: list[str] | None = None,
+    user_root: Path | None = None,
+    fetcher: Fetcher | None = None,
+) -> CatalogManifest:
+    """Fetch remote ``catalog.json`` with ETag/TTL caching and multi-mirror fallback."""
+    with _catalog_sync_lock:
+        return _sync_catalog_locked(
+            force=force,
+            url=url,
+            urls=urls,
+            user_root=user_root,
+            fetcher=fetcher,
+        )
+
+
+def _sync_catalog_locked(
     *,
     force: bool = False,
     url: str | None = None,
@@ -489,8 +583,39 @@ def install_from_archive(
     return registry.get_loaded(spec.id, user_root=base)
 
 
+_GITHUB_HOSTS = frozenset({'github.com', 'objects.githubusercontent.com'})
+_SHARD_SUFFIX_RE = re.compile(r'^-p[1-9][0-9]*$')
+
+
+def _is_github_host(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or '').lower()
+    return host in _GITHUB_HOSTS
+
+
+def _matches_sharded_release_base(base_dir: str, mirror_bases: list[str]) -> bool:
+    """Return True if ``base_dir`` is a same-repo sharded GitHub Release (e.g. ``templates-catalog-p2``).
+
+    Strict prefix + regex check prevents SSRF / arbitrary external hosts from inheriting COS mirrors.
+    """
+    if not _allowed_url(base_dir):
+        return False
+    parsed = urllib.parse.urlparse(base_dir)
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return False
+    for mirror_base in mirror_bases:
+        if not mirror_base.endswith('/releases/download/templates-catalog'):
+            continue
+        if base_dir.startswith(mirror_base) and _SHARD_SUFFIX_RE.match(base_dir[len(mirror_base):]):
+            return True
+    return False
+
+
 def _archive_download_urls(download_url: str) -> list[str]:
-    """Return ordered archive URLs: primary download_url plus matching filenames on catalog mirrors."""
+    """Return ordered archive URLs: primary download_url plus matching filenames on catalog mirrors.
+
+    Supports both exact mirror bases (e.g. ``templates-catalog``) and sharded GitHub Releases
+    (``templates-catalog-p2``, ``p3``, ...) falling back to flat non-GitHub mirrors such as COS.
+    """
     urls = [download_url]
     if '/' not in download_url:
         return urls
@@ -498,13 +623,32 @@ def _archive_download_urls(download_url: str) -> list[str]:
     if not filename or filename in {'.', '..'} or '/' in filename or '\\' in filename:
         return urls
     mirror_bases = [u.rsplit('/', 1)[0] for u in catalog_urls() if '/' in u]
-    if base_dir not in mirror_bases:
+    if base_dir in mirror_bases:
+        for mirror_base in mirror_bases:
+            candidate = f'{mirror_base}/{filename}'
+            if candidate not in urls:
+                urls.append(candidate)
         return urls
-    for mirror_base in mirror_bases:
-        candidate = f'{mirror_base}/{filename}'
-        if candidate not in urls:
-            urls.append(candidate)
+    if _matches_sharded_release_base(base_dir, mirror_bases):
+        for mirror_base in mirror_bases:
+            if _is_github_host(mirror_base):
+                continue
+            candidate = f'{mirror_base}/{filename}'
+            if candidate not in urls:
+                urls.append(candidate)
     return urls
+
+
+def get_remote_entry(
+    template_id: str,
+    *,
+    user_root: Path | None = None,
+) -> CatalogEntry | None:
+    """Look up a template entry in the locally cached remote catalog."""
+    manifest, _ = read_cached_catalog(user_root=user_root)
+    if manifest is None:
+        return None
+    return next((item for item in manifest.templates if item.id == template_id), None)
 
 
 def install_remote_template(
@@ -515,59 +659,61 @@ def install_remote_template(
     fetcher: Fetcher | None = None,
 ) -> registry.LoadedTemplate:
     """Download and install a template by ID from the remote catalog."""
-    manifest = catalog
-    if manifest is None:
-        manifest, _ = read_cached_catalog(user_root=user_root)
-    if manifest is None:
-        manifest = sync_catalog(force=True, user_root=user_root, fetcher=fetcher)
+    with template_write_lock(template_id):
+        manifest = catalog
+        if manifest is None:
+            manifest, _ = read_cached_catalog(user_root=user_root)
+        if manifest is None:
+            manifest = sync_catalog(force=True, user_root=user_root, fetcher=fetcher)
 
-    entry = next((item for item in manifest.templates if item.id == template_id), None)
-    if entry is None:
-        manifest = sync_catalog(force=True, user_root=user_root, fetcher=fetcher)
         entry = next((item for item in manifest.templates if item.id == template_id), None)
-    if entry is None:
-        raise TemplateCatalogError(f'模板目录中未找到模板: {template_id}')
+        if entry is None:
+            manifest = sync_catalog(force=True, user_root=user_root, fetcher=fetcher)
+            entry = next((item for item in manifest.templates if item.id == template_id), None)
+        if entry is None:
+            raise TemplateCatalogError(f'模板目录中未找到模板: {template_id}')
 
-    do_fetch = fetcher or _http_get
-    archive_bytes = b''
-    used_url = entry.download_url
-    last_error: TemplateCatalogError | None = None
-    candidates = _archive_download_urls(entry.download_url)
-    for idx, candidate_url in enumerate(candidates):
-        timeout = ARCHIVE_PRIMARY_TIMEOUT_SEC if idx < len(candidates) - 1 else ARCHIVE_TIMEOUT_SEC
-        try:
-            status, body, _ = do_fetch(candidate_url, timeout=timeout, max_bytes=MAX_ARCHIVE_BYTES)
-        except TemplateCatalogError as error:
-            last_error = error
-            logger.debug('Template archive mirror failed (%s): %s', candidate_url, error)
-            continue
-        if status == 200 and body:
-            archive_bytes = body
-            used_url = candidate_url
-            break
-    if not archive_bytes:
-        if last_error is not None:
-            raise last_error
-        raise TemplateCatalogError(f'下载模板包失败: {template_id}')
-    return install_from_archive(
-        archive_bytes,
-        expected_sha256=entry.sha256,
-        expected_id=entry.id,
-        source_url=used_url,
-        user_root=user_root,
-    )
+        do_fetch = fetcher or _http_get
+        archive_bytes = b''
+        used_url = entry.download_url
+        last_error: TemplateCatalogError | None = None
+        candidates = _archive_download_urls(entry.download_url)
+        for idx, candidate_url in enumerate(candidates):
+            timeout = ARCHIVE_PRIMARY_TIMEOUT_SEC if idx < len(candidates) - 1 else ARCHIVE_TIMEOUT_SEC
+            try:
+                status, body, _ = do_fetch(candidate_url, timeout=timeout, max_bytes=MAX_ARCHIVE_BYTES)
+            except TemplateCatalogError as error:
+                last_error = error
+                logger.debug('Template archive mirror failed (%s): %s', candidate_url, error)
+                continue
+            if status == 200 and body:
+                archive_bytes = body
+                used_url = candidate_url
+                break
+        if not archive_bytes:
+            if last_error is not None:
+                raise last_error
+            raise TemplateCatalogError(f'下载模板包失败: {template_id}')
+        return install_from_archive(
+            archive_bytes,
+            expected_sha256=entry.sha256,
+            expected_id=entry.id,
+            source_url=used_url,
+            user_root=user_root,
+        )
 
 
 def uninstall_template(template_id: str, *, user_root: Path | None = None) -> bool:
     """Remove a user-installed template folder. Built-in templates cannot be deleted."""
     if not is_valid_template_slug(template_id):
         raise TemplateCatalogError(f'无效的模板 ID: {template_id}')
-    base = user_root if user_root is not None else user_templates_root()
-    target = base / template_id
-    if not target.is_dir():
-        raise TemplateCatalogError(f'未安装可卸载的用户模板: {template_id}')
-    shutil.rmtree(target)
-    return True
+    with template_write_lock(template_id):
+        base = user_root if user_root is not None else user_templates_root()
+        target = base / template_id
+        if not target.is_dir():
+            raise TemplateCatalogError(f'未安装可卸载的用户模板: {template_id}')
+        shutil.rmtree(target)
+        return True
 
 
 def _local_preview_path(folder: Path, filename: str) -> Path | None:
@@ -715,6 +861,9 @@ def list_template_items(
             'poster_url': f'{asset_prefix}/{spec.id}/assets/poster.webp' if has_poster else (remote.poster_url if remote else None),
             'preview_mp4_url': f'{asset_prefix}/{spec.id}/assets/preview.mp4' if has_mp4 else (remote.preview_mp4_url if remote else None),
             'preview_webm_url': f'{asset_prefix}/{spec.id}/assets/preview.webm' if has_webm else (remote.preview_webm_url if remote else None),
+            'collection': (remote.collection if (remote and remote.collection is not None) else m.collection),
+            'archetype': (remote.archetype if (remote and remote.archetype is not None) else m.archetype),
+            'match_profile': (remote.match_profile if (remote and remote.match_profile is not None) else m.match_profile),
         })
 
     # Append built-in classic fallback unless cloud overrides hide it.
@@ -738,6 +887,9 @@ def list_template_items(
             'poster_url': None,
             'preview_mp4_url': None,
             'preview_webm_url': None,
+            'collection': None,
+            'archetype': None,
+            'match_profile': None,
         })
 
     # Append installable remote templates not yet installed locally.
@@ -769,6 +921,9 @@ def list_template_items(
                 'poster_url': entry.poster_url,
                 'preview_mp4_url': entry.preview_mp4_url,
                 'preview_webm_url': entry.preview_webm_url,
+                'collection': entry.collection,
+                'archetype': entry.archetype,
+                'match_profile': entry.match_profile,
             })
 
     # Unified shelf sort across built-in, installed, and cloud templates:

@@ -24,7 +24,7 @@ from backend.services.platform_strategy import PORTRAIT_SAFE_AREAS
 SAFE_AREAS = PORTRAIT_SAFE_AREAS
 PACKAGING_FIELDS = ('title_lines', 'cues', 'kicker', 'emphasis', 'numbers', 'gloss', 'speakers', 'stickers')
 
-TEMPLATE_ID_RE = re.compile(r'^[a-z][a-z0-9_-]{1,31}$')
+TEMPLATE_ID_RE = re.compile(r'^[a-z][a-z0-9_-]{1,63}$')
 RESERVED_TEMPLATE_IDS = frozenset({'classic', 'none', 'auto', 'default', 'custom', 'all', 'sync', 'install'})
 
 
@@ -79,6 +79,9 @@ class MetaSpec(BaseModel):
     min_app_version: str | None = Field(default=None, max_length=32)
     author: str = Field(default='AutoClip', max_length=64)
     preview_layout: Literal['crop', 'blur', 'fit'] = 'blur'
+    collection: str | None = Field(default=None, max_length=64)
+    archetype: str | None = Field(default=None, max_length=64)
+    match_profile: dict | None = None
 
 
 class CaptionLayoutSpec(BaseModel):
@@ -347,6 +350,7 @@ class TemplateSpec(BaseModel):
     meta: MetaSpec | None = None
     variables: list[TemplateVariableSpec] = Field(default_factory=list, max_length=12)
     motion_runtime: Literal['svg', 'gsap'] = 'svg'
+    motion_policy: Literal['self_contained', 'allow_motion_v3', 'allow_automotion'] = 'self_contained'
     qa: dict = Field(default_factory=dict)
 
     @field_validator('id')
