@@ -3,14 +3,26 @@ import { useTranslation } from 'react-i18next'
 import { getLocale, t } from '../i18n'
 import { acToast, Icon } from '../ui'
 import { useFlag } from '../analytics/flags'
+import {
+  trackTemplateOverride,
+  trackTemplatePickerShown,
+  trackTemplatePreviewFailed,
+  trackTemplatePreviewPlayed,
+} from '../analytics/studio'
 import { chosenTemplate } from '../features/studio/editingStyle'
 import {
+  assignPreview,
   CATEGORY_ORDER,
   categoryLabel,
+  classifyPreviewError,
+  fallbackPreviewUrl,
   itemCategory,
+  previewUrl,
   resolveTemplateDisplayName,
+  tryFallbackPreview,
 } from '../features/studio/editingStyleCatalogUtils'
 import { loadStylePreview, posterForTemplate } from '../features/studio/editingStyleMedia'
+import { readStyle } from '../features/studio/editingStyleSession'
 import {
   importTemplateArchive,
   installRemoteTemplate,
@@ -25,6 +37,7 @@ import {
   sliceProgressiveItems,
   STYLES_LIBRARY_BATCH_SIZE,
 } from '../features/studio/stylesLibraryPagination'
+import { applyColdStartExplorationSlots } from '../features/studio/templateExploration'
 import TemplateCloneModal from '../features/studio/TemplateCloneModal'
 import './StylesLibraryPage.css'
 
@@ -69,6 +82,24 @@ export default function StylesLibraryPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const selectionSeqRef = useRef(0)
+  const shownTrackedRef = useRef(false)
+  const reportedPlayRef = useRef<Set<string>>(new Set())
+  const reportedFailRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (shownTrackedRef.current || items.length === 0) return
+    shownTrackedRef.current = true
+    const snap = typeof readStyle === 'function' ? readStyle() : null
+    const rec = snap?.result
+    trackTemplatePickerShown({
+      recommended: rec?.template || selectedId || 'editorial',
+      reason_code: rec?.reason_code || 'default',
+      matcher_version: rec?.matcher_version || 'v2',
+      flag_variant: 'styles_tab',
+      source_kind: 'none',
+      latency_ms: snap?.latencyMs ?? 0,
+    })
+  }, [items.length, selectedId])
 
   const reducedMotion = useMemo(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
@@ -80,19 +111,59 @@ export default function StylesLibraryPage() {
     const item = items.find(entry => entry.id === hoveredId)
     if (!item) return
     let cancelled = false
+    const snap = typeof readStyle === 'function' ? readStyle() : null
+    const matcherVersion = snap?.result?.matcher_version || 'v2'
     void loadStylePreview(item.id, item).then(urls => {
       if (cancelled) return
       const node = videosRef.current[hoveredId]
-      const src = urls.mp4 || urls.webm
+      const src = previewUrl(node, urls)
       if (!node || !src) return
-      if (node.dataset.src !== src) {
-        node.dataset.src = src
-        node.src = src
-      }
+      assignPreview(node, src, fallbackPreviewUrl(src, urls))
       node.muted = true
-      node.play().then(() => {
-        if (!cancelled) node.dataset.playing = '1'
-      }).catch(() => undefined)
+      const begun = typeof performance !== 'undefined' ? performance.now() : 0
+      const emitPlay = () => {
+        if (cancelled) return
+        node.dataset.playing = '1'
+        if (reportedPlayRef.current.has(item.id)) return
+        reportedPlayRef.current.add(item.id)
+        const rankIdx = orderedItemsRef.current.findIndex(entry => entry.id === item.id)
+        trackTemplatePreviewPlayed({
+          template: item.id,
+          trigger: 'hover',
+          first_frame_ms: begun ? Math.max(0, Math.round(performance.now() - begun)) : 0,
+          ...(rankIdx >= 0 ? { candidate_rank: rankIdx + 1 } : {}),
+          ...(item.collection ? { collection: item.collection } : {}),
+          ...(item.archetype ? { archetype: item.archetype } : {}),
+          exploration_slot: explorationIdsRef.current.has(item.id),
+          matcher_version: matcherVersion,
+          is_recommended: item.id === snap?.result?.template,
+        })
+      }
+      const handlePlayError = (err: unknown) => {
+        node.dataset.playing = '0'
+        const errName = err instanceof Error ? err.name : (err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name || '') : '')
+        if (cancelled || errName === 'AbortError' || errName === 'NotAllowedError') return
+        if (tryFallbackPreview(node)) {
+          node.play().then(emitPlay).catch((fallbackErr: unknown) => {
+            const fbName = fallbackErr instanceof Error ? fallbackErr.name : ''
+            if (cancelled || fbName === 'AbortError' || fbName === 'NotAllowedError') return
+            const kind = classifyPreviewError(node.error?.code)
+            if (!kind || reportedFailRef.current.has(item.id)) return
+            reportedFailRef.current.add(item.id)
+            trackTemplatePreviewFailed({ template: item.id, error_kind: kind })
+          })
+          return
+        }
+        const kind = classifyPreviewError(node.error?.code)
+        if (!kind || reportedFailRef.current.has(item.id)) return
+        reportedFailRef.current.add(item.id)
+        trackTemplatePreviewFailed({ template: item.id, error_kind: kind })
+      }
+      node.play().then(emitPlay).catch(handlePlayError)
+    }).catch(() => {
+      if (cancelled || reportedFailRef.current.has(item.id)) return
+      reportedFailRef.current.add(item.id)
+      trackTemplatePreviewFailed({ template: item.id, error_kind: 'unknown' })
     })
     return () => {
       cancelled = true
@@ -104,19 +175,49 @@ export default function StylesLibraryPage() {
     }
   }, [hoveredId, items, reducedMotion])
 
-  const selectTemplate = (id: string) => {
+  const selectTemplate = (id: string, rank?: number, isExploration?: boolean, item?: TemplateCatalogItem) => {
     selectionSeqRef.current += 1
+    if (id !== selectedId) {
+      const snap = typeof readStyle === 'function' ? readStyle() : null
+      trackTemplateOverride({
+        from_template: selectedId,
+        to_template: id,
+        template: id,
+        stage: 'pre_import',
+        ...(typeof rank === 'number' && rank >= 1 ? { candidate_rank: rank } : {}),
+        ...(item?.collection ? { collection: item.collection } : {}),
+        ...(item?.archetype ? { archetype: item.archetype } : {}),
+        ...(typeof isExploration === 'boolean' ? { exploration_slot: isExploration } : {}),
+        matcher_version: snap?.result?.matcher_version || 'v2',
+        ...(snap?.result?.template ? { recommended: snap.result.template, recommended_template: snap.result.template } : {}),
+      })
+    }
     writeRememberedTemplate(id)
     setSelectedId(id)
   }
 
-  const handleExplicitDownload = async (item: TemplateCatalogItem) => {
+  const handleExplicitDownload = async (item: TemplateCatalogItem, rank?: number, isExploration?: boolean) => {
     if (installingId || item.installed) return
     const ownerSeq = ++selectionSeqRef.current
     setInstallingId(item.id)
     try {
       await installRemoteTemplate(item.id)
       if (selectionSeqRef.current === ownerSeq) {
+        if (item.id !== selectedId) {
+          const snap = typeof readStyle === 'function' ? readStyle() : null
+          trackTemplateOverride({
+            from_template: selectedId,
+            to_template: item.id,
+            template: item.id,
+            stage: 'pre_import',
+            ...(typeof rank === 'number' && rank >= 1 ? { candidate_rank: rank } : {}),
+            ...(item.collection ? { collection: item.collection } : {}),
+            ...(item.archetype ? { archetype: item.archetype } : {}),
+            ...(typeof isExploration === 'boolean' ? { exploration_slot: isExploration } : {}),
+            matcher_version: snap?.result?.matcher_version || 'v2',
+            ...(snap?.result?.template ? { recommended: snap.result.template, recommended_template: snap.result.template } : {}),
+          })
+        }
         writeRememberedTemplate(item.id)
         setSelectedId(item.id)
       }
@@ -211,13 +312,26 @@ export default function StylesLibraryPage() {
     })
   }, [items, statusFilter, category, search, searchIndex])
 
+  const { items: orderedItems, explorationIds } = useMemo(
+    () => applyColdStartExplorationSlots(filteredItems, {
+      searchQuery: search,
+      statusFilter,
+      category,
+    }),
+    [filteredItems, search, statusFilter, category],
+  )
+  const orderedItemsRef = useRef(orderedItems)
+  orderedItemsRef.current = orderedItems
+  const explorationIdsRef = useRef(explorationIds)
+  explorationIdsRef.current = explorationIds
+
   useEffect(() => {
     setVisibleCount(STYLES_LIBRARY_BATCH_SIZE)
   }, [search, category, statusFilter])
 
   const { visibleItems, remainingCount, hasMore } = useMemo(
-    () => sliceProgressiveItems(filteredItems, visibleCount),
-    [filteredItems, visibleCount],
+    () => sliceProgressiveItems(orderedItems, visibleCount),
+    [orderedItems, visibleCount],
   )
 
   useEffect(() => {
@@ -227,14 +341,14 @@ export default function StylesLibraryPage() {
     const observer = new IntersectionObserver(
       entries => {
         if (entries.some(entry => entry.isIntersecting)) {
-          setVisibleCount(prev => nextProgressiveCount(prev, filteredItems.length))
+          setVisibleCount(prev => nextProgressiveCount(prev, orderedItems.length))
         }
       },
       { rootMargin: '400px 0px' },
     )
     observer.observe(sentinel)
     return () => observer.disconnect()
-  }, [hasMore, filteredItems.length])
+  }, [hasMore, orderedItems.length])
 
   return (
     <div
@@ -368,13 +482,15 @@ export default function StylesLibraryPage() {
         ) : (
           <>
             <div className="ac-styles-lib__grid" data-testid="styles-lib-grid">
-              {visibleItems.map(item => {
+              {visibleItems.map((item, idx) => {
               const name = resolveTemplateDisplayName(item, locale, item.id)
               const poster = posterForTemplate(item.id, item)
               const isSelected = item.installed && item.id === selectedId
               const isInstalling = installingId === item.id
               const isUninstalling = uninstallingId === item.id
               const catLabel = categoryLabel(itemCategory(item))
+              const rank = idx + 1
+              const isExploration = explorationIds.has(item.id)
 
               return (
                 <article
@@ -384,6 +500,7 @@ export default function StylesLibraryPage() {
                   data-style-id={item.id}
                   data-installed={item.installed ? 'true' : 'false'}
                   data-selected={isSelected ? 'true' : 'false'}
+                  data-exploration-slot={isExploration ? 'true' : undefined}
                   onMouseEnter={() => setHoveredId(item.id)}
                   onMouseLeave={() => setHoveredId(prev => prev === item.id ? null : prev)}
                   onFocus={() => setHoveredId(item.id)}
@@ -395,7 +512,7 @@ export default function StylesLibraryPage() {
                 >
                   <div
                     className={`ac-styles-card__frame${isSelected ? ' is-selected' : ''}${item.installed ? ' is-clickable' : ''}`}
-                    onClick={item.installed ? () => selectTemplate(item.id) : undefined}
+                    onClick={item.installed ? () => selectTemplate(item.id, rank, isExploration, item) : undefined}
                   >
                     <img
                       className="ac-styles-card__poster"
@@ -430,7 +547,7 @@ export default function StylesLibraryPage() {
                               data-style-id={item.id}
                               onClick={event => {
                                 event.stopPropagation()
-                                selectTemplate(item.id)
+                                selectTemplate(item.id, rank, isExploration, item)
                               }}
                             >
                               {isSelected ? (
@@ -469,7 +586,7 @@ export default function StylesLibraryPage() {
                             disabled={Boolean(installingId)}
                             onClick={event => {
                               event.stopPropagation()
-                              void handleExplicitDownload(item)
+                              void handleExplicitDownload(item, rank, isExploration)
                             }}
                           >
                             ↓ {t('styles_lib.action_get')}
