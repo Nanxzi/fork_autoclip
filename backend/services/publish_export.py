@@ -178,6 +178,17 @@ def slice_srt(entries: Sequence[Dict[str, Any]], start: float, end: float, line_
             raw_sec = str(e.get("source_text") or e.get("original") or "").replace("\n", " ").strip()
             if raw_sec and raw_sec != text:
                 secondary = raw_sec
+        words = e.get("words") if isinstance(e.get("words"), (list, tuple)) else None
+        if words and (s < start or t > end):
+            from backend.services.studio.caption_layout import trim_caption_to_window
+            text = trim_caption_to_window(text, s, t, start, end, words=words)
+            if not text:
+                continue
+            if secondary:
+                secondary = trim_caption_to_window(secondary, s, t, start, end)
+            s, t = max(s, start), min(t, end)
+            if t <= s:
+                continue
         if line_limit:
             from backend.services.studio.caption_layout import timed_screens
             # Paginate on the source clock BEFORE clipping. A scene starting halfway through
@@ -189,6 +200,15 @@ def slice_srt(entries: Sequence[Dict[str, Any]], start: float, end: float, line_
         else:
             screens = [(s, t, text, secondary)]
         for a, b, screen, orig in screens:
+            if a < start or b > end:
+                from backend.services.studio.caption_layout import lines_for, trim_caption_to_window, width as _caption_width
+                screen = trim_caption_to_window(screen, a, b, start, end)
+                if not screen:
+                    continue
+                if line_limit and _caption_width(screen) > line_limit:
+                    screen = "\n".join(lines_for(screen, line_limit)[:2])
+                if bilingual and orig:
+                    orig = trim_caption_to_window(orig, a, b, start, end)
             a, b = max(a, start) - start, min(b, end) - start
             if b <= a or round(b * 1000) <= round(a * 1000):
                 continue
@@ -321,8 +341,8 @@ def _build_filter(req: ExportRequest, spec: Dict[str, Any], srt_path: Optional[P
         nxt = "out"
         parts.append(
             f"[{last}]drawtext=fontfile={_escape_filter_path(font)}:textfile={_escape_filter_path(title_path)}"
-            f":reload=0:x=(w-text_w)/2:y=h*0.08:fontsize=42:fontcolor=white:borderw=3:bordercolor=black"
-            f":box=1:boxcolor=black@0.45:boxborderw=18:enable='lt(t\\,4)'[{nxt}]"
+            f":reload=0:x=(w-text_w)/2:y=h*0.05:fontsize=42:fontcolor=white:borderw=2:bordercolor=black"
+            f":box=1:boxcolor=black@0.42:boxborderw=12:enable='lt(t\\,4)'[{nxt}]"
         )
         last = nxt
     if not parts:
