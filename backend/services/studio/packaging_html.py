@@ -100,6 +100,61 @@ def collapse_hashes(hashes: list[str]) -> list[dict]:
     return runs
 
 
+DENSE_ANIM_MIN_FRAMES = 180
+DENSE_ANIM_CONSECUTIVE = 24
+DENSE_ANIM_STRIDE = 5
+
+
+def extract_exact_frames(fill: dict | None, frame_count: int, fps: int) -> frozenset[int]:
+    """Collect frame indexes where captions, cards, or numbers change so dense quantization never shifts them."""
+    if frame_count <= 0 or fps <= 0:
+        return frozenset()
+    last_idx = frame_count - 1
+    exact: set[int] = {0, last_idx}
+    if not isinstance(fill, dict):
+        return frozenset(exact)
+
+    def _add_sec(val: object) -> None:
+        try:
+            idx = int(round(float(val) * fps))
+        except (TypeError, ValueError):
+            return
+        if 0 <= idx <= last_idx:
+            exact.add(idx)
+
+    def _add_frame(val: object) -> None:
+        try:
+            idx = int(val)
+        except (TypeError, ValueError):
+            return
+        if 0 <= idx <= last_idx:
+            exact.add(idx)
+
+    for moment in fill.get('moments') or []:
+        if not isinstance(moment, dict):
+            continue
+        _add_sec(moment.get('t0'))
+        _add_sec(moment.get('t1'))
+        for seg in moment.get('zh') or []:
+            if isinstance(seg, dict):
+                _add_sec(seg.get('t0'))
+                _add_sec(seg.get('t1'))
+    for word in fill.get('words') or []:
+        if isinstance(word, dict):
+            _add_frame(word.get('start_frame'))
+            _add_frame(word.get('end_frame'))
+    for card in fill.get('gloss') or []:
+        if isinstance(card, dict):
+            _add_frame(card.get('start_frame'))
+            _add_frame(card.get('end_frame'))
+    number = fill.get('number')
+    if isinstance(number, dict):
+        _add_frame(number.get('start_frame'))
+        _add_frame(number.get('end_frame'))
+        _add_frame(number.get('hold_frame'))
+    return frozenset(exact)
+
+
 async def capture_changed(
     frame_count: int,
     fps: int,
@@ -108,26 +163,60 @@ async def capture_changed(
     pages: int = PAGES,
     *,
     out_dir: Path | None = None,
+    exact_frames: frozenset[int] | set[int] | None = None,
+    dense_threshold: int = DENSE_ANIM_CONSECUTIVE,
+    dense_stride: int = DENSE_ANIM_STRIDE,
 ) -> list[dict]:
     """Capture only frames whose hash differs from the previous frame on that page.
 
     ``render(page, time_seconds)`` returns the hash. ``shoot(page, index)`` returns PNG bytes
     or a ``Path`` already written to disk. When ``out_dir`` is provided, PNG bytes are flushed
     immediately to ``out_dir/<index:05d>.png`` so 1080x1920 RGBA buffers do not accumulate in RAM.
+
+    Adaptive dense-animation quantization: sparse cue-driven templates never produce
+    ``dense_threshold`` consecutive unique hashes and stay 100% 30fps exact. Continuous
+    per-frame animations (e.g. a moving progress needle on a 52s clip) automatically step
+    by ``dense_stride`` between ``exact_frames`` boundaries while preserving exact
+    ``sum(count) == frame_count`` and frame-accurate subtitle/card transitions.
     """
     if fps <= 0:
         raise OverlayEncodeError('capture')
 
+    allow_quantize = (
+        exact_frames is not None
+        and frame_count >= DENSE_ANIM_MIN_FRAMES
+        and dense_threshold > 0
+        and dense_stride > 1
+    )
+    pinned = exact_frames or frozenset()
+
     async def one(ordinal: int, indices: list[int]) -> list[dict]:
         frames: list[dict] = []
         last = None
+        consecutive_changes = 0
+        dense_active = False
+        last_shot_index = -10**9
+        chunk_end = indices[-1] if indices else -1
         for index in indices:
+            if (
+                dense_active
+                and frames
+                and index != chunk_end
+                and index not in pinned
+                and (index - last_shot_index) < dense_stride
+            ):
+                frames[-1]['count'] += 1
+                continue
             digest = await render(ordinal, index / fps)
             if not isinstance(digest, str) or not digest:
                 raise OverlayEncodeError('capture')
             if frames and digest == last:
                 frames[-1]['count'] += 1
+                consecutive_changes = 0
                 continue
+            consecutive_changes += 1
+            if allow_quantize and not dense_active and consecutive_changes >= dense_threshold:
+                dense_active = True
             png = await shoot(ordinal, index)
             if out_dir is not None and isinstance(png, (bytes, bytearray)):
                 target = out_dir / f'{int(index):05d}.png'
@@ -135,22 +224,33 @@ async def capture_changed(
                 png = target
             frames.append({'index': index, 'hash': digest, 'count': 1, 'png': png})
             last = digest
+            last_shot_index = index
         return frames
 
     groups = await asyncio.gather(*(one(ordinal, chunk) for ordinal, chunk in enumerate(split_indices(frame_count, pages))))
     return [frame for group in groups for frame in group]
 
 
-def budget_seconds() -> float:
-    """Per-clip overlay budget. ``AUTOCLIP_TEMPLATE_BUDGET_SEC`` overrides the 90s default."""
-    raw = os.getenv('AUTOCLIP_TEMPLATE_BUDGET_SEC', '90').strip()
-    try:
-        value = float(raw)
-    except ValueError:
+def budget_seconds(duration: float = 0.0) -> float:
+    """Per-clip overlay budget. ``AUTOCLIP_TEMPLATE_BUDGET_SEC`` overrides the default.
+
+    Base budget is 90s for clips <= 30s; longer continuous-animation clips (e.g. 52s
+    podcast_dark dial needle) scale smoothly up to 240s so published remote templates
+    do not silently downgrade to classic on normal hardware.
+    """
+    env_raw = os.getenv('AUTOCLIP_TEMPLATE_BUDGET_SEC', '').strip()
+    if env_raw:
+        try:
+            value = float(env_raw)
+        except ValueError:
+            return 90.0
+        if 1 <= value <= 600:
+            return value
         return 90.0
-    if value < 1 or value > 600:
+    dur = max(0.0, float(duration or 0.0))
+    if dur <= 20.0:
         return 90.0
-    return value
+    return min(300.0, round(90.0 + (dur - 20.0) * 5.0, 1))
 
 
 def overlay_cache_limit() -> int:
@@ -520,7 +620,7 @@ def report_overlay_failure(error: BaseException) -> None:
 
 
 def ffv1_args() -> list[str]:
-    return ['-c:v', 'ffv1', '-level', '3', '-pix_fmt', 'yuva444p']
+    return ['-c:v', 'ffv1', '-level', '3', '-slices', '4', '-pix_fmt', 'yuva444p']
 
 
 def concat_quote(path: Path | str) -> str:
@@ -721,7 +821,9 @@ async def _playwright_frames(template: str, fill: dict, frame_count: int, fps: i
         browser = await playwright.chromium.launch(**launch_kwargs())
         try:
             pages = []
-            for _ordinal in range(min(PAGES, max(1, frame_count))):
+            target_pages = max(PAGES, 6) if frame_count >= 600 else (max(PAGES, 4) if frame_count >= 300 else PAGES)
+            page_count = min(target_pages, max(1, frame_count), max(2, os.cpu_count() or 2))
+            for _ordinal in range(page_count):
                 page = await browser.new_page(viewport={'width': width, 'height': height}, device_scale_factor=1)
                 await install_async_sandbox(page, sandbox_roots)
                 await page.route('**/_shared/*', _fallback_shared)
@@ -765,7 +867,10 @@ async def _playwright_frames(template: str, fill: dict, frame_count: int, fps: i
                     return target
                 return await pages[ordinal].screenshot(omit_background=True, type='png')
 
-            return await capture_changed(frame_count, fps, render, shoot, out_dir=out_dir)
+            exact = extract_exact_frames(effective_fill, frame_count, fps)
+            return await capture_changed(
+                frame_count, fps, render, shoot, pages=page_count, out_dir=out_dir, exact_frames=exact,
+            )
         finally:
             try:
                 await browser.close()
@@ -887,7 +992,7 @@ def prepare_overlay(project_id: str, template: str, packaging, duration: float, 
     dest.unlink(missing_ok=True)
     now = clock or time.monotonic
     budget_started = now()
-    budget = budget_seconds()
+    budget = budget_seconds(duration)
 
     def remaining() -> float:
         return budget - (now() - budget_started)
