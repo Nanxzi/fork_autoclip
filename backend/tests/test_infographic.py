@@ -27,9 +27,12 @@ def job():
             "params": {},
         }
     ]
+    # Start after three seconds even on the 30 fps clock.
+    ctx["frames"] = 300
+    ctx["shots"][0].update(end=300, source_end_us=20200000)
     ctx["cues"] = [
-        {"start": 20, "end": 64, "id": "a", "text": "部分地区"},
-        {"start": 64, "end": 170, "id": "b", "text": "最高增长 30%"},
+        {"start": 110, "end": 154, "id": "a", "text": "部分地区"},
+        {"start": 154, "end": 260, "id": "b", "text": "最高增长 30%"},
     ]
     scene = {
         "window": "w0",
@@ -63,8 +66,8 @@ def test_grounded_clock(job, fps):
     data = job["director"].call_args.args[1]
     assert "plate_ref" not in str(data) and "protected_regions" not in str(data)
     (cut,) = result.cuts
-    assert cut.window.start == 20 and cut.window.end == 20 + 5 * fps[0] // fps[1]
-    assert cut.onsets[1] == 44 / (cut.window.end - 20)
+    assert cut.window.start == 110 and cut.window.end == 110 + 5 * fps[0] // fps[1]
+    assert cut.onsets[1] == 44 / (cut.window.end - 110)
     assert [a.mode for a in result.direction.plan.actions] == [
         "live",
         "cutaway",
@@ -168,8 +171,8 @@ def test_measure_before_render(job, monkeypatch, tmp_path):
         "kind": "caption",
     }
     row = {
-        "start": 20,
-        "end": 170,
+        "start": 110,
+        "end": 260,
         "occupied": {
             "status": "reported",
             "has_rendered_layers": True,
@@ -190,17 +193,22 @@ def test_measure_before_render(job, monkeypatch, tmp_path):
 
 
 def test_missing_playwright_keeps_live(job, monkeypatch, tmp_path):
-    from backend.core import optional_deps
+    from importlib import import_module
 
+    # A previous optional-runtime test can restore sys.modules but leave a
+    # stale package attribute. Patch the same module that render() imports.
+    optional_deps = import_module("backend.core.optional_deps")
     load = Mock(return_value=None)
     monkeypatch.setattr(optional_deps, "safe_import_optional", load)
     row = {
-        "start": 20,
-        "end": 170,
+        "start": 110,
+        "end": 260,
         "occupied": {"status": "reported", "has_rendered_layers": False, "rects": []},
     }
     result = ink.prepare(**job, measure=lambda _: [row], folder=tmp_path)
-    load.assert_any_call("playwright.sync_api", attr="sync_playwright", reason="automotion_ink")
+    load.assert_any_call(
+        "playwright.sync_api", attr="sync_playwright", reason="automotion_ink"
+    )
     assert result.status == "render_failed"
     assert not result.intervals and not list(tmp_path.iterdir())
 
@@ -249,6 +257,14 @@ require(process.argv[2]);
       onsets:[0,.3,.55].slice(0,n)});
     for(const t of [1,0,.4,.8]){
       calls.length=0; draw(t);
+      const text=calls.filter(([key])=>key==='fillText').map(([,value])=>value);
+      if(text.some(s=>/^0[1-3]$/.test(s))) throw Error('detached number: '+text);
+      if(preview&&text.some(s=>s!=='test')) throw Error('premature reveal: '+text);
+      if(kind==='process'&&!preview){
+        const spoken=[0,.3,.55].slice(0,n).filter(start=>start<t).length;
+        const cards=calls.filter(([key,,,w])=>key==='fillRect'&&w<width).length;
+        if(cards!==spoken||text.length!==spoken+1)throw Error('unlabelled or premature card');
+      }
       if(calls.flat().some(x=>typeof x==='number'&&!Number.isFinite(x)))throw Error(kind);
     }
     }
@@ -261,23 +277,28 @@ require(process.argv[2]);
     subprocess.run(["node", str(probe), str(sdk)], check=True, timeout=30)
 
 
-def test_opening_binds_to_later_evidence(job):
+def _opening_job(job):
     ctx = job["context"]
     ctx["frames"] = 620
     ctx["shots"][0].update(end=620, source_end_us=30866667)
-    ctx["cues"][0].update(start=350, end=394)
-    ctx["cues"][1].update(start=394, end=490)
+    ctx["cues"][0].update(start=440, end=484)
+    ctx["cues"][1].update(start=484, end=580)
     ctx["cues"].insert(
-        0, {"start": 0, "end": 82, "id": "intro", "text": "哪些地区的变化最明显？"}
+        0, {"start": 90, "end": 172, "id": "intro", "text": "哪些地区的变化最明显？"}
     )
     raw = job["director"].return_value
     raw["opening"] = {"window": "w0", "cue": "intro", "label": "地区"}
     raw["scenes"][0]["window"] = "w1"
+    return raw
+
+
+def test_opening_binds_to_later_evidence(job):
+    raw = _opening_job(job)
     result = am.direct(**job)
     assert result.status == "planned"
     lead, payoff = result.cuts
     assert lead.preview and not payoff.preview
-    assert lead.window.start == 0 and lead.window.end == 102
+    assert lead.window.start == 90 and lead.window.end == 192
     assert lead.thread == payoff.thread == "地区"
     assert [b.label for b in lead.scene.beats] == ["地区"]
     assert job["director"].call_args.args[1]["opening_windows"] == ["w0"]
@@ -285,6 +306,72 @@ def test_opening_binds_to_later_evidence(job):
     assert am.direct(**job).status == "invalid_design"
     raw["opening"].update(window="w1", cue="a", label="部分")
     assert am.direct(**job).status == "invalid_design"
+
+
+@pytest.mark.parametrize(
+    "text,label,expected",
+    [
+        ("These are not guaranteed returns.", "guaranteed returns", "invalid_design"),
+        ("These are guaranteed returns.", "guaranteed returns", "planned"),
+        ("总计十万", "十万", "invalid_design"),
+        ("系统一年节省多少？", "系统一年", "invalid_design"),
+        ("统一平台十万个用户", "统一平台十万", "invalid_design"),
+        ("The count was ten.", "ten", "invalid_design"),
+    ],
+)
+def test_opening_evidence(job, text, label, expected):
+    raw = _opening_job(job)
+    job["context"]["cues"][0]["text"] = text
+    raw["opening"]["label"] = label
+    assert am.direct(**job).status == expected
+
+
+def test_opening_negation_across_cues(job):
+    raw = _opening_job(job)
+    cues = job["context"]["cues"]
+    cues[0].update(start=110, text="guaranteed returns.")
+    cues.insert(0, {"start": 90, "end": 110, "id": "prev", "text": "These are not"})
+    raw["opening"].update(window="w1", label="guaranteed returns")
+    raw["scenes"][0]["window"] = "w2"
+    assert am.direct(**job).status == "invalid_design"
+
+
+@pytest.mark.parametrize(
+    "text,label",
+    [("up to ten", "ten"), ("ten percent", "ten"), ("最多十万", "十万")],
+)
+def test_word_number_limits(job, text, label):
+    job["context"]["cues"][1]["text"] = "Forecast: " + text
+    beat = job["director"].return_value["scenes"][0]["beats"][1]
+    beat["label"] = label
+    assert am.direct(**job).status == "invalid_design"
+    beat["label"] = text
+    assert am.direct(**job).status == "planned"
+
+
+def test_failed_cleanup_preserves_live_fallback(job, tmp_path, monkeypatch):
+    _opening_job(job)
+
+    def measure(direction):
+        for a in direction.plan.actions:
+            if a.mode == "cutaway":
+                yield {
+                    "start": a.start,
+                    "end": a.end,
+                    "occupied": {
+                        "status": "reported",
+                        "has_rendered_layers": False,
+                        "rects": [],
+                    },
+                }
+
+    blocked = Mock(side_effect=PermissionError)
+    with monkeypatch.context() as m:
+        m.setattr(ink, "render", Mock(side_effect=[None, OSError()]))
+        m.setattr(Path, "unlink", blocked)
+        result = ink.prepare(**job, measure=measure, folder=tmp_path)
+    assert result.status == "render_failed" and not result.intervals
+    blocked.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -318,8 +405,8 @@ def test_portrait_safe_band_and_frozen_palette(job, monkeypatch, tmp_path):
     job["kit"].update(template="editorial", aspects=["portrait"])
     job["context"].update(width=1080, height=1920, aspect="portrait")
     row = {
-        "start": 20,
-        "end": 170,
+        "start": 110,
+        "end": 260,
         "occupied": {
             "status": "reported",
             "has_rendered_layers": True,
@@ -373,3 +460,65 @@ def test_cross_cue_qualifier_cannot_be_dropped(job, prefix, value):
     assert am.direct(**job).status == "invalid_design"
     job["context"]["cues"][0]["text"] = "The actual number is"
     assert am.direct(**job).status == "planned"
+
+
+@pytest.mark.parametrize("topic", ["统一平台", "統一標準", "唯一入口"])
+def test_opening_mandarin_noun(job, topic):
+    raw = _opening_job(job)
+    job["context"]["cues"][0]["text"] = topic + "带来哪些变化？"
+    raw["opening"]["label"] = topic
+    assert am.direct(**job).status == "planned"
+
+    # Test the metric on its own, independent of the repeated-topic guard.
+    del raw["opening"]
+    raw["scenes"][0]["beats"][1]["label"] = topic
+    job["context"]["cues"][-1]["text"] = topic
+    assert am.direct(**job).status == "invalid_design"
+
+
+@pytest.mark.parametrize("people,first", [("solo", 90), ("duo", 150), ("group", 150)])
+@pytest.mark.parametrize("fps", [(30, 1), (30000, 1001)])
+def test_live_intro_applies_to_all_windows(job, people, first, fps):
+    ctx = job["context"]
+    ctx.update(fps_num=fps[0], fps_den=fps[1], frames=360)
+    ctx["shots"][0].update(people_count=people, end=360, source_end_us=22200000)
+    ctx["cues"] = [
+        {"start": t, "end": t + 1, "id": f"q{t}", "text": "增长30%。"}
+        for t in (0, 89, 90, 149, 150, 180)
+    ]
+    scene = job["director"].return_value["scenes"][0]
+    scene.update(emphasis=0, beats=[{"cue": f"q{first}", "label": "增长30%"}])
+    result = am.direct(**job)
+    data = job["director"].call_args.args[1]
+    assert min(w["start_seconds"] for w in data["windows"].values()) >= first / 30
+    assert result.status == "planned" and result.cuts[0].window.start == first
+
+
+def test_intro_only_has_no_window_or_call(job):
+    ctx = job["context"]
+    ctx["cues"] = [{"start": 0, "end": 180, "id": "a", "text": "Welcome"}]
+    assert am.direct(**job).status == "no_window"
+    job["director"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "01",
+        "②",
+        "Step 03",
+        "01 / 02",
+        "第１步",
+        "要点二",
+        "cognitively lacking",
+        "because of",
+        "取决于",
+        "this",
+    ],
+)
+def test_no_placeholder_or_fragment_even_if_quoted(job, label):
+    job["context"]["cues"][1]["text"] = label + " more information"
+    scene = job["director"].return_value["scenes"][0]
+    scene.update(kind="process", relation="parts")
+    scene["beats"][1]["label"] = label
+    assert am.direct(**job).status == "invalid_design"

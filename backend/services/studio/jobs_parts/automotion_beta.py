@@ -1,0 +1,1689 @@
+"""AutoMotion AI dynamic diagram (Beta) production worker & state machine.
+
+Implements the Studio Beta handoff (`autoclip.motion/0.2`) documented in
+`docs/AUTOMOTION_INK.md`:
+
+1. Never overwrites the original `variant['render_job_id']` or original MP4.
+2. Stores versioned state under `output_variant['automotion_beta']` in `studio.json`.
+3. Ensures real `ShotFramingState` + `ProtectedRegion` exist for every scene
+   (including landscape) before calling `prepare_ink_cutaways(...)`.
+4. Uses a single-shot injected `llm_call(prompt, data, *, timeout_s)` with
+   retries and failover disabled, strictly within `budget_sec=25.0`.
+5. Never treats `plan.receipt.status == "enhanced"` as final success: only
+   marks `status="enhanced"` + `active_version="enhanced"` after
+   `plan.render(measure=..., folder=private_scratch)` returns `prepared` AND
+   `apply_layered_cutaway_hook` (pre-caption layered substitution + single
+   HTML caption pass + audio/frame verification) publishes a brand-new
+   `enhanced_job_id` MP4.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import suppress
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from backend.core import project_cancellation
+from backend.core.failure_codes import UserFacingError
+from backend.core.sentry_setup import studio_error_code
+from backend.services.studio.jobs_parts._facade import jobs_facade
+from backend.services.studio.jobs_parts.state import _tracked
+from backend.services.studio.models import Draft
+
+logger = logging.getLogger("backend.services.studio.jobs")
+
+AUTOMOTION_BETA_BUDGET_SEC = 40.0
+AUTOMOTION_BETA_FPS = 30
+_ACTIVE_RUN_LOCK = threading.Lock()
+_ACTIVE_RUN_TOKENS: set[str] = set()
+_STALE_SAME_INSTANCE_GRACE_SEC = 30.0
+
+
+def _register_active_run(run_token: str) -> None:
+    if run_token:
+        with _ACTIVE_RUN_LOCK:
+            _ACTIVE_RUN_TOKENS.add(run_token)
+
+
+def _unregister_active_run(run_token: str) -> None:
+    if run_token:
+        with _ACTIVE_RUN_LOCK:
+            _ACTIVE_RUN_TOKENS.discard(run_token)
+
+
+def _is_zombie_running_state(existing: Any, current_instance: str) -> bool:
+    """Return True when a persisted `running` state belongs to a dead process or orphaned token."""
+    if not isinstance(existing, dict) or existing.get("status") != "running":
+        return False
+    saved_instance = str(existing.get("instance_id") or existing.get("instance") or "").strip()
+    if saved_instance and saved_instance != current_instance:
+        return True
+    tok = str(existing.get("_run_token") or "").strip()
+    with _ACTIVE_RUN_LOCK:
+        if tok and tok in _ACTIVE_RUN_TOKENS:
+            return False
+    updated_raw = str(existing.get("updated_at") or "").strip()
+    if not updated_raw:
+        return True
+    try:
+        dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - dt).total_seconds()
+        return age >= _STALE_SAME_INSTANCE_GRACE_SEC
+    except ValueError:
+        return True
+AUTOMOTION_BETA_STATUSES = frozenset(
+    ("idle", "running", "enhanced", "kept_live", "fallback", "failed")
+)
+AUTOMOTION_BETA_STAGES = frozenset(("analyzing", "designing", "rendering", ""))
+AUTOMOTION_BETA_TRIGGERS = frozenset(("auto", "manual"))
+AUTOMOTION_BETA_VERSIONS = frozenset(("original", "enhanced"))
+_BUILTIN_CAPTION_ONLY_TEMPLATES = frozenset(("editorial", "editorial_landscape"))
+
+
+def default_automotion_beta(template_id: str = "", *, trigger: str = "manual") -> dict[str, Any]:
+    return {
+        "status": "idle",
+        "stage": "",
+        "trigger": trigger if trigger in AUTOMOTION_BETA_TRIGGERS else "manual",
+        "active_version": "original",
+        "enhanced_job_id": None,
+        "reason": "",
+        "cutaway_count": 0,
+        "elapsed_ms": 0,
+        "template_id": str(template_id or ""),
+        "prepare_receipt": {},
+        "export_receipt": {},
+        "updated_at": "",
+    }
+
+
+def public_automotion_beta(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a clean public snapshot (strips internal worker tracking fields)."""
+    base = default_automotion_beta()
+    if isinstance(state, dict):
+        for key in base:
+            if key in state:
+                base[key] = state[key]
+    return base
+
+
+def _emit_beta_event(event: str, properties: dict[str, Any]) -> None:
+    """Validate and log/record a pure-enum/numeric telemetry event (zero PII)."""
+    try:
+        from backend.core.event_catalog import validate_event
+
+        payload = {k: v for k, v in properties.items() if v is not None}
+        errors = validate_event(event, payload)
+        if errors:
+            logger.debug("AutoMotion Beta telemetry validation skipped (%s): %s", event, errors)
+            return
+        logger.info("telemetry event=%s props=%s", event, payload)
+    except Exception:  # noqa: BLE001 - telemetry must never break production flow
+        pass
+
+
+def _template_supports_caption_only(template_id: str) -> bool:
+    """Return True if `template_id` natively supports `fill.automotion.mode == 'caption_only'`."""
+    if template_id in _BUILTIN_CAPTION_ONLY_TEMPLATES:
+        return True
+    from backend.services.studio.templates import registry as template_registry
+
+    if not template_registry.is_html_template(template_id):
+        return False
+    try:
+        folder = template_registry.resolve_dir(template_id)
+        js_file = folder / "template.js"
+        if js_file.is_file() and "caption_only" in js_file.read_text(encoding="utf-8", errors="ignore"):
+            return True
+        yaml_file = folder / "template.yaml"
+        if yaml_file.is_file():
+            manifest_text = yaml_file.read_text(encoding="utf-8", errors="ignore")
+            if "caption_only" in manifest_text:
+                return True
+    except Exception:  # noqa: BLE001 - unreadable template defaults to unsupported
+        return False
+    return False
+
+
+def _resolve_variant_template_id(variant: dict[str, Any], orig_job: dict[str, Any] | None, aspect: str) -> str:
+    from backend.services.studio.automotion import ink_render
+
+    builtin_fallback = "editorial_landscape" if aspect == "landscape" else "editorial"
+    candidate = str(variant.get("html_template") or "").strip()
+    if not candidate and isinstance(orig_job, dict):
+        tr = (orig_job.get("result") or {}).get("template_render") or {}
+        t = str(tr.get("template") or "").strip()
+        if t and t not in ("classic", "none"):
+            candidate = t
+    if not candidate or candidate in ("classic", "none"):
+        return builtin_fallback
+    expected_aspect = "landscape" if candidate == "editorial_landscape" else "portrait"
+    if (
+        candidate not in ink_render.THEMES
+        or expected_aspect != aspect
+        or not _template_supports_caption_only(candidate)
+    ):
+        logger.info(
+            "AutoMotion Beta: template %s is outside ink_render.THEMES or lacks caption_only (%s); using built-in %s for enhanced copy",
+            candidate,
+            aspect,
+            builtin_fallback,
+        )
+        return builtin_fallback
+    return candidate
+
+
+def _is_llm_ready() -> bool:
+    """Return True when a configured text LLM provider is currently available."""
+    try:
+        from backend.core.llm_manager import get_llm_manager
+
+        route = get_llm_manager()._snapshot_call_route()
+        return route.provider is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_packaging_runtime_ready() -> bool:
+    """Return True when the HTML packaging runtime (Playwright + Chromium) is installed."""
+    try:
+        from backend.services import packaging_runtime
+
+        return bool(packaging_runtime.is_installed())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_framing_runtime_ready() -> bool:
+    """Return True when the local framing detector runtime (OpenCV/YuNet) is installed."""
+    try:
+        from backend.services.studio import framing
+
+        return bool(framing.is_installed())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _compute_template_digest(template_id: str) -> str:
+    """Compute a deterministic 64-char SHA-256 digest of the installed template package."""
+    from backend.services.studio.templates import registry as template_registry
+
+    hasher = hashlib.sha256()
+    hasher.update(template_id.encode("utf-8"))
+    if template_registry.is_html_template(template_id):
+        try:
+            folder = template_registry.resolve_dir(template_id)
+            for name in ("template.yaml", "index.html", "template.js", "style.css"):
+                target = folder / name
+                if target.is_file():
+                    hasher.update(b"\x00")
+                    hasher.update(name.encode("utf-8"))
+                    hasher.update(b"\x00")
+                    hasher.update(target.read_bytes())
+        except Exception:  # noqa: BLE001 - fallback to id digest if folder unavailable
+            pass
+    return hasher.hexdigest()
+
+
+def _caption_safe_rect_for_aspect(aspect: str) -> dict[str, float]:
+    if aspect == "landscape":
+        return {"x": 0.0, "y": 0.84, "w": 1.0, "h": 0.16}
+    return {"x": 0.0, "y": 0.74, "w": 1.0, "h": 0.26}
+
+
+def _find_variant_and_draft(data: dict[str, Any], variant_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    variant = next(
+        (item for item in data.get("output_variants") or [] if isinstance(item, dict) and item.get("id") == variant_id),
+        None,
+    )
+    if variant is None:
+        raise FileNotFoundError("成片版本不存在")
+    if variant.get("status") != "completed" or not variant.get("render_job_id"):
+        raise UserFacingError("请等待原成片渲染完成后再启用 AI 动态图解", code="validation")
+    orig_job = next(
+        (job for job in data.get("jobs") or [] if isinstance(job, dict) and job.get("job_id") == variant.get("render_job_id")),
+        None,
+    )
+    if orig_job is None:
+        raise FileNotFoundError("原成片渲染记录不存在")
+    draft_dict = orig_job.get("snapshot")
+    if not isinstance(draft_dict, dict):
+        draft_dict = next(
+            (d for d in data.get("drafts") or [] if isinstance(d, dict) and d.get("id") == variant.get("draft_id")),
+            None,
+        )
+    if not isinstance(draft_dict, dict):
+        raise FileNotFoundError("成片草稿不存在")
+    return variant, orig_job, draft_dict
+
+
+def request_automotion_beta(
+    project_id: str,
+    variant_id: str,
+    *,
+    trigger: str = "manual",
+    auto_motion_mode: str | None = None,
+) -> dict[str, Any]:
+    """Opt-in trigger for AutoMotion Beta on a completed output variant.
+
+    Idempotent when already running. Never mutates `variant['render_job_id']`.
+    """
+    _j = jobs_facade()
+    norm_trigger = trigger if trigger in AUTOMOTION_BETA_TRIGGERS else "manual"
+    # Validate source video exists before claiming the run.
+    source_video = _j.source(project_id)
+    if source_video is None or not Path(source_video).is_file():
+        raise FileNotFoundError("原素材视频不存在")
+
+    run_token = uuid.uuid4().hex
+    started_new = False
+    resolved_template = ""
+
+    def claim(data):
+        nonlocal started_new, resolved_template
+        variant, orig_job, draft_dict = _find_variant_and_draft(data, variant_id)
+        aspect = str(draft_dict.get("aspect") or variant.get("aspect") or "portrait")
+        if aspect not in ("portrait", "landscape"):
+            res = orig_job.get("result") or {}
+            aspect = "landscape" if int(res.get("width") or 0) > int(res.get("height") or 0) else "portrait"
+        resolved_template = _resolve_variant_template_id(variant, orig_job, aspect)
+
+        existing = variant.get("automotion_beta")
+        if isinstance(existing, dict) and existing.get("status") == "running":
+            if not _is_zombie_running_state(existing, _j.store.INSTANCE):
+                return public_automotion_beta(existing)
+            logger.info(
+                "AutoMotion Beta recovering stale running state on %s/%s (saved_instance=%s current=%s)",
+                project_id,
+                variant_id,
+                existing.get("instance_id") or existing.get("instance") or "",
+                _j.store.INSTANCE,
+            )
+
+        prev_enhanced = existing.get("enhanced_job_id") if isinstance(existing, dict) else None
+        state = {
+            "status": "running",
+            "stage": "analyzing",
+            "trigger": norm_trigger,
+            "active_version": "original",
+            "enhanced_job_id": prev_enhanced,
+            "reason": "",
+            "cutaway_count": 0,
+            "elapsed_ms": 0,
+            "template_id": resolved_template,
+            "prepare_receipt": {},
+            "export_receipt": {},
+            "updated_at": _j.store.now(),
+            "instance": _j.store.INSTANCE,
+            "instance_id": _j.store.INSTANCE,
+            "_run_token": run_token,
+        }
+        variant["automotion_beta"] = state
+        started_new = True
+        return public_automotion_beta(state)
+
+    with _j.store.lock:
+        snapshot = _j.store.change(project_id, claim)
+        if started_new:
+            _register_active_run(run_token)
+            req_props: dict[str, Any] = {
+                "source_surface": "output_variant_card",
+                "template_id": resolved_template,
+                "trigger": norm_trigger,
+            }
+            if auto_motion_mode:
+                req_props["auto_motion_mode"] = auto_motion_mode
+            _emit_beta_event("automotion_beta_requested", req_props)
+            try:
+                _j.render_executor.submit(
+                    _j._run_automotion_beta_job,
+                    project_id,
+                    variant_id,
+                    run_token,
+                    trigger=norm_trigger,
+                    auto_motion_mode=auto_motion_mode,
+                    _io_receipt=("automotion_beta", variant_id, run_token),
+                )
+            except Exception as error:  # noqa: BLE001 - preserve original variant on dispatch failure
+                _unregister_active_run(run_token)
+                _j.store.remember_submission_rejection(
+                    project_id,
+                    ("automotion_beta", variant_id, run_token),
+                    error_code=studio_error_code(error),
+                )
+                logger.warning("AutoMotion Beta dispatch failed: %s", type(error).__name__)
+                _settle_automotion_beta(
+                    project_id,
+                    variant_id,
+                    run_token,
+                    status="failed",
+                    active_version="original",
+                    reason="dispatch_failed",
+                    cutaway_count=0,
+                    elapsed_ms=0,
+                    template_id=resolved_template,
+                    prepare_receipt={},
+                    export_receipt={},
+                    trigger=norm_trigger,
+                )
+                return {
+                    "variant_id": variant_id,
+                    "automotion_beta": public_automotion_beta(
+                        next(
+                            (
+                                v.get("automotion_beta")
+                                for v in _j.store.read(project_id).get("output_variants") or []
+                                if v.get("id") == variant_id
+                            ),
+                            None,
+                        )
+                    ),
+                }
+    return {"variant_id": variant_id, "automotion_beta": snapshot}
+
+
+def switch_automotion_beta_version(project_id: str, variant_id: str, version: str) -> dict[str, Any]:
+    """Persist `active_version` (`original` | `enhanced`) on `output_variant['automotion_beta']`."""
+    _j = jobs_facade()
+    if version not in AUTOMOTION_BETA_VERSIONS:
+        raise UserFacingError("不支持的版本类型，仅支持 original 或 enhanced", code="validation")
+
+    studio_out_dir = _j.store.directory(project_id) / "output" / "studio"
+
+    def update(data):
+        variant = next(
+            (item for item in data.get("output_variants") or [] if isinstance(item, dict) and item.get("id") == variant_id),
+            None,
+        )
+        if variant is None:
+            raise FileNotFoundError("成片版本不存在")
+        state = variant.get("automotion_beta")
+        if not isinstance(state, dict):
+            state = default_automotion_beta()
+            variant["automotion_beta"] = state
+        if version == "enhanced":
+            enhanced_job_id = str(state.get("enhanced_job_id") or "").strip()
+            if not enhanced_job_id:
+                raise UserFacingError("当前版本尚未生成增强成片，无法切换", code="validation")
+            enhanced_mp4 = studio_out_dir / f"{enhanced_job_id}.mp4"
+            if not enhanced_mp4.is_file():
+                raise FileNotFoundError("增强成片文件不存在，请重新生成")
+        state["active_version"] = version
+        state["updated_at"] = _j.store.now()
+        return public_automotion_beta(state)
+
+    updated = _j.store.change(project_id, update)
+    _emit_beta_event("automotion_beta_version_switched", {"version": version})
+    return {"variant_id": variant_id, "automotion_beta": updated}
+
+
+def _update_automotion_beta_stage(
+    project_id: str,
+    variant_id: str,
+    run_token: str,
+    stage: str,
+) -> None:
+    """Persist real-time stage progress (`analyzing` | `designing` | `rendering`) while running."""
+    if stage not in AUTOMOTION_BETA_STAGES:
+        return
+    _j = jobs_facade()
+
+    def mutate(data):
+        variant = next(
+            (item for item in data.get("output_variants") or [] if isinstance(item, dict) and item.get("id") == variant_id),
+            None,
+        )
+        if variant is None:
+            return
+        cur = variant.get("automotion_beta")
+        if not isinstance(cur, dict) or cur.get("status") != "running":
+            return
+        if cur.get("_run_token") and cur.get("_run_token") != run_token:
+            return
+        cur["stage"] = stage
+        cur["updated_at"] = _j.store.now()
+
+    _j.store.change(project_id, mutate)
+
+
+def _settle_automotion_beta(
+    project_id: str,
+    variant_id: str,
+    run_token: str,
+    *,
+    status: str,
+    active_version: str,
+    reason: str,
+    cutaway_count: int,
+    elapsed_ms: int,
+    template_id: str,
+    prepare_receipt: dict[str, Any],
+    export_receipt: dict[str, Any],
+    enhanced_job_id: str | None = None,
+    enhanced_job_record: dict[str, Any] | None = None,
+    trigger: str | None = None,
+) -> None:
+    _j = jobs_facade()
+
+    def mutate(data):
+        variant = next(
+            (item for item in data.get("output_variants") or [] if isinstance(item, dict) and item.get("id") == variant_id),
+            None,
+        )
+        if variant is None:
+            return
+        cur = variant.get("automotion_beta")
+        if isinstance(cur, dict) and cur.get("_run_token") and cur.get("_run_token") != run_token:
+            return
+        prev_enhanced = cur.get("enhanced_job_id") if isinstance(cur, dict) else None
+        prev_trigger = cur.get("trigger") if isinstance(cur, dict) else None
+        resolved_trigger = trigger if trigger in AUTOMOTION_BETA_TRIGGERS else (
+            prev_trigger if prev_trigger in AUTOMOTION_BETA_TRIGGERS else "manual"
+        )
+        final_enhanced_id = enhanced_job_id if enhanced_job_id is not None else prev_enhanced
+        if enhanced_job_record is not None:
+            jobs_list = data.setdefault("jobs", [])
+            jobs_list[:] = [j for j in jobs_list if j.get("job_id") != enhanced_job_record.get("job_id")]
+            jobs_list.append(enhanced_job_record)
+        variant["automotion_beta"] = {
+            "status": status if status in AUTOMOTION_BETA_STATUSES else "failed",
+            "stage": "",
+            "trigger": resolved_trigger,
+            "active_version": active_version if active_version in AUTOMOTION_BETA_VERSIONS else "original",
+            "enhanced_job_id": final_enhanced_id,
+            "reason": str(reason or ""),
+            "cutaway_count": max(0, int(cutaway_count)),
+            "elapsed_ms": max(0, int(elapsed_ms)),
+            "template_id": str(template_id or ""),
+            "prepare_receipt": dict(prepare_receipt or {}),
+            "export_receipt": dict(export_receipt or {}),
+            "updated_at": _j.store.now(),
+        }
+
+    _j.store.change(project_id, mutate)
+
+
+def _ensure_scene_shot_states(video: Path, draft: Draft, *, width: int, height: int, cues: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Ensure every scene carries real `ShotFramingState` + `ProtectedRegion` (including landscape)."""
+    scene_dicts = [s.model_dump() for s in draft.scenes]
+    if all(bool(s.get("shot_states")) for s in scene_dicts):
+        return scene_dicts
+
+    from backend.services.publish_export import _probe
+    from backend.services.studio import framing
+
+    if not framing.is_installed():
+        return scene_dicts
+    info = _probe(video)
+    source_w = int(info.get("width") or 0)
+    source_h = int(info.get("height") or 0)
+    if source_w <= 0 or source_h <= 0:
+        return scene_dicts
+
+    try:
+        scans = framing.scan_speakers(video, draft.scenes)
+        framed = framing.auto_frame(
+            video,
+            draft,
+            source_w,
+            source_h,
+            window=(width, height),
+            scans=scans,
+            cues=cues,
+        )
+    except (
+        project_cancellation.JobStopped,
+        project_cancellation.ProjectDeleted,
+        project_cancellation.ServiceRestarted,
+    ):
+        raise
+    except Exception as error:  # noqa: BLE001 - unknown shots safely stay live
+        logger.warning("AutoMotion Beta shot solver failed (%s); preserving live on unknown shots", type(error).__name__)
+        return scene_dicts
+
+    by_id = {row["id"]: row for row in (framed.get("scenes") or []) if isinstance(row, dict) and "id" in row}
+    enriched: list[dict[str, Any]] = []
+    for scene in scene_dicts:
+        solved = by_id.get(scene["id"])
+        if solved is not None:
+            merged = dict(scene)
+            if not merged.get("shot_states") and solved.get("shot_states"):
+                merged["shot_states"] = solved["shot_states"]
+            if solved.get("has_demo_slide"):
+                merged["has_demo_slide"] = True
+            enriched.append(merged)
+        else:
+            enriched.append(scene)
+    return enriched
+
+
+def _extract_source_cues(project_id: str, draft: Draft) -> list[dict[str, Any]]:
+    """Extract ordered source-second cues overlapping `draft.scenes`."""
+    cues: list[dict[str, Any]] = []
+    if draft.packaging is not None and getattr(draft.packaging, "cues", None):
+        for cue in draft.packaging.cues:
+            text = str(getattr(cue, "text", "") or "").strip()
+            start = float(getattr(cue, "start", 0.0))
+            end = float(getattr(cue, "end", 0.0))
+            if text and end > start:
+                cues.append({"start": start, "end": end, "text": text})
+    if cues:
+        cues.sort(key=lambda r: (r["start"], r["end"]))
+        return cues
+
+    from backend.pipeline.quality import to_seconds
+    from backend.services.publish_export import _load_srt_entries
+
+    entries = _load_srt_entries(project_id)
+    for entry in entries or []:
+        start = float(to_seconds(entry["start_time"]))
+        end = float(to_seconds(entry["end_time"]))
+        text = str(entry.get("text") or "").strip()
+        if not text or end <= start:
+            continue
+        if any(start < scene.end and end > scene.start for scene in draft.scenes):
+            cues.append({"start": start, "end": end, "text": text})
+    cues.sort(key=lambda r: (r["start"], r["end"]))
+    return cues
+
+
+def _make_single_shot_llm_call():
+    """Build a synchronous single-shot `llm_call(prompt, data, *, timeout_s)` with zero retries/failover."""
+
+    def llm_call(prompt: str, data: Any, *, timeout_s: float = AUTOMOTION_BETA_BUDGET_SEC):
+        from backend.core.job_budget import clip_step_budget
+        from backend.core.llm_degrade import fail_fast_on_timeout, single_attempt_cap
+        from backend.core.llm_manager import get_llm_manager
+
+        mgr = get_llm_manager()
+        route = mgr._snapshot_call_route()
+        if route.provider is None:
+            raise UserFacingError("文字模型未配置", code="llm_not_configured")
+
+        bounded_timeout = max(1.0, min(AUTOMOTION_BETA_BUDGET_SEC, float(timeout_s)))
+        with clip_step_budget(bounded_timeout), single_attempt_cap(), fail_fast_on_timeout():
+            return mgr.call(
+                prompt,
+                data,
+                _route=route,
+                _retry_managed=True,
+            )
+
+    return llm_call
+
+
+def _build_overlay_packaging(project_id: str, draft: Draft, template_id: str) -> Any:
+    if draft.packaging is not None:
+        return draft.packaging
+    from backend.services.publish_export import _load_srt_entries
+    from backend.services.studio.packaging import draft_lines
+    from backend.services.studio.templates import registry as template_registry
+
+    entries = _load_srt_entries(project_id) if draft.subtitles else []
+    burns_header = False
+    if template_registry.is_html_template(template_id):
+        layout_spec = template_registry.get(template_id).effective_caption_layout()
+        burns_header = bool(layout_spec and layout_spec.burn_cover_title)
+    raw_title = (draft.title or "").strip()
+    raw_hook = (draft.hook or "").strip()
+    title_lines = [line.strip() for line in raw_title.splitlines() if line.strip()][:2]
+    if not title_lines and raw_hook:
+        title_lines = [line.strip() for line in raw_hook.splitlines() if line.strip()][:2]
+    deck_line = raw_hook if (burns_header and raw_hook and raw_hook != raw_title) else ""
+    return {
+        "captions_enabled": draft.subtitles,
+        "audience_language": draft.language,
+        "cues": draft_lines(entries, [scene.model_dump() for scene in draft.scenes]),
+        "title": raw_title,
+        "title_lines": title_lines,
+        "hook": raw_hook,
+        "deck": deck_line,
+        "title_enabled": bool(title_lines or raw_hook),
+    }
+
+
+def _render_clean_layered_plate(
+    project_id: str,
+    video: Path,
+    draft: Draft,
+    dest_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int = AUTOMOTION_BETA_FPS,
+    total_frames: int,
+) -> Path:
+    """Render a clean pre-caption `layered` live plate (no burned captions or HTML overlay)."""
+    from backend.services import render_limits, video_encoder
+    from backend.services.publish_export import ExportRequest, _build_filter, _probe
+    from backend.services.studio import audio as studio_audio
+    from backend.utils.ffmpeg_utils import get_ffmpeg_path
+
+    info = _probe(video)
+    keep_audio = draft.original_audio and studio_audio.has_audio(video)
+    ffmpeg_bin = get_ffmpeg_path()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Render each scene cleanly without subtitles/title, then concat if multi-scene.
+    scene_files: list[Path] = []
+    for idx, scene in enumerate(draft.scenes):
+        project_cancellation.checkpoint(project_id)
+        scene_out = dest_path.parent / f"plate_scene_{idx:03d}.mp4"
+        duration = max(0.04, float(scene.end) - float(scene.start))
+        req = ExportRequest(
+            project_id,
+            draft.id,
+            layout=draft.layout if draft.layout in ("crop", "blur", "fit", "keep") else "crop",
+        )
+        # Build clean picture filter (no srt, no hook, no cover title) matching draft aspect/crop.
+        spec = {
+            "w": width,
+            "h": height,
+            "src_w": int(info.get("width") or width),
+            "src_h": int(info.get("height") or height),
+            "crop_x": scene.crop_x,
+            "crop_track": scene.crop_track,
+            "aspect": draft.aspect,
+        }
+        try:
+            built = _build_filter(req, spec, None, None, None, draft.subtitle_style)
+        except Exception:  # noqa: BLE001
+            built = None
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            *render_limits.input_args(),
+            "-ss",
+            f"{float(scene.start):.6f}",
+            "-t",
+            f"{duration:.6f}",
+            "-i",
+            str(video),
+        ]
+        if isinstance(built, tuple) and len(built) == 2 and built[0] and built[1]:
+            graph, last = built
+            cmd.extend(
+                [
+                    "-filter_complex",
+                    f"{graph};[{last}]fps={fps},format=yuv420p[plate_v]",
+                    "-map",
+                    "[plate_v]",
+                ]
+            )
+            if keep_audio:
+                cmd.extend(["-map", "0:a?"])
+        else:
+            if req.layout in ("fit", "keep"):
+                fallback_vf = (
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p"
+                )
+            else:
+                fallback_vf = (
+                    f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                    f"crop={width}:{height},setsar=1,fps={fps},format=yuv420p"
+                )
+            cmd.extend(["-vf", fallback_vf])
+        cmd.extend(
+            [
+                "-r",
+                str(fps),
+                "-vsync",
+                "cfr",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+        if keep_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+        else:
+            cmd.append("-an")
+        cmd.extend([*render_limits.output_args(), str(scene_out)])
+        full_cmd, priority = render_limits.low_priority(cmd)
+        project_cancellation.run(full_cmd, check=True, capture_output=True, text=True, timeout=300, **priority)
+        scene_files.append(scene_out)
+
+    if len(scene_files) == 1:
+        raw_plate = scene_files[0]
+    else:
+        concat_list = dest_path.parent / "plate_concat.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in scene_files) + "\n",
+            encoding="utf-8",
+        )
+        raw_plate = dest_path.parent / "plate_joined.mp4"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps),
+            "-vsync",
+            "cfr",
+        ]
+        if keep_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+        else:
+            cmd.append("-an")
+        cmd.append(str(raw_plate))
+        full_cmd, priority = render_limits.low_priority(cmd)
+        project_cancellation.run(full_cmd, check=True, capture_output=True, text=True, timeout=300, **priority)
+
+    # Trim/pad video strictly to exact `total_frames` so LayeredFrameClock matches frame-for-frame,
+    # and cap audio independently at exact target duration (NEVER `-shortest`) so:
+    #   - a short AAC audio track never truncates video tail frames, and
+    #   - a long audio track never stretches the container beyond the video frame clock.
+    target_sec = total_frames / float(fps)
+    trim_cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(raw_plate),
+        "-vf",
+        f"fps={fps},tpad=stop_mode=clone:stop_duration=0.5,trim=end_frame={total_frames},setpts=PTS-STARTPTS,format=yuv420p",
+        "-frames:v",
+        str(total_frames),
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "16",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if keep_audio:
+        trim_cmd.extend(
+            [
+                "-af",
+                f"atrim=end={target_sec:.6f},asetpts=PTS-STARTPTS",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ]
+        )
+    else:
+        trim_cmd.append("-an")
+    trim_cmd.append(str(dest_path))
+    full_cmd, priority = render_limits.low_priority(trim_cmd)
+    project_cancellation.run(full_cmd, check=True, capture_output=True, text=True, timeout=300, **priority)
+    _ = video_encoder  # keep module reference consistent with render pipeline
+    return dest_path
+
+
+def _composite_single_caption_pass(
+    substituted_plate: Path,
+    final_output_path: Path,
+    *,
+    overlay_path: Path,
+    expected_frames: int,
+    has_audio: bool,
+    project_id: str,
+) -> dict[str, Any]:
+    """Composite the single HTML caption overlay onto the substituted plate and verify via ffprobe."""
+    from backend.services import render_limits
+    from backend.services.publish_export import _probe
+    from backend.services.studio.automotion.studio_bridge import _probe_media_stats
+    from backend.utils.ffmpeg_utils import get_ffmpeg_path, get_ffprobe_path
+
+    project_cancellation.checkpoint(project_id)
+    ffmpeg_bin = get_ffmpeg_path()
+    partial = final_output_path.with_name(final_output_path.name + ".partial.mp4")
+    partial.unlink(missing_ok=True)
+    final_output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        *render_limits.input_args(),
+        "-i",
+        str(substituted_plate),
+        "-i",
+        str(overlay_path),
+        "-filter_complex",
+        "[0:v][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[v]",
+        "-map",
+        "[v]",
+    ]
+    if has_audio:
+        cmd.extend(["-map", "0:a?", "-c:a", "copy"])
+    else:
+        cmd.append("-an")
+    cmd.extend(
+        [
+            "-frames:v",
+            str(expected_frames),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            *render_limits.output_args(),
+            str(partial),
+        ]
+    )
+    full_cmd, priority = render_limits.low_priority(cmd)
+    try:
+        project_cancellation.run(full_cmd, check=True, capture_output=True, text=True, timeout=300, **priority)
+        probed = _probe(partial)
+        if not probed or int(probed.get("width") or 0) <= 0 or int(probed.get("height") or 0) <= 0:
+            raise RuntimeError("caption_pass_probe_failed")
+        stats = _probe_media_stats(partial, ffprobe_bin=get_ffprobe_path())
+        if not stats:
+            raise RuntimeError("caption_pass_probe_failed")
+        if has_audio and not stats["has_audio"]:
+            raise RuntimeError("caption_pass_audio_missing")
+        actual_frames = int(stats["nb_read_frames"])
+        if actual_frames != expected_frames:
+            raise RuntimeError(f"caption_pass_frame_mismatch:{actual_frames}!={expected_frames}")
+        partial.replace(final_output_path)
+        return {
+            "status": "enhanced",
+            "width": int(probed.get("width") or 0),
+            "height": int(probed.get("height") or 0),
+            "duration": float(probed.get("duration") or 0.0),
+            "frames": actual_frames,
+            "audio": bool(stats["has_audio"]),
+        }
+    finally:
+        with suppress(OSError):
+            partial.unlink(missing_ok=True)
+
+
+@_tracked("render")
+def _run_automotion_beta_job(
+    project_id: str,
+    variant_id: str,
+    run_token: str,
+    *,
+    trigger: str = "manual",
+    auto_motion_mode: str | None = None,
+) -> None:
+    """Worker entrypoint for AutoMotion Beta enhancement."""
+    _j = jobs_facade()
+    norm_trigger = trigger if trigger in AUTOMOTION_BETA_TRIGGERS else "manual"
+    started = time.monotonic()
+    template_id = ""
+    aspect = "portrait"
+    prepare_receipt: dict[str, Any] = {}
+    export_receipt: dict[str, Any] = {}
+
+    def _elapsed_ms() -> int:
+        return max(0, int((time.monotonic() - started) * 1000))
+
+    def _finish(
+        status: str,
+        reason: str,
+        *,
+        active_version: str = "original",
+        cutaway_count: int = 0,
+        enhanced_job_id: str | None = None,
+        enhanced_job_record: dict[str, Any] | None = None,
+    ) -> None:
+        elapsed = _elapsed_ms()
+        _settle_automotion_beta(
+            project_id,
+            variant_id,
+            run_token,
+            status=status,
+            active_version=active_version,
+            reason=reason,
+            cutaway_count=cutaway_count,
+            elapsed_ms=elapsed,
+            template_id=template_id,
+            prepare_receipt=prepare_receipt,
+            export_receipt=export_receipt,
+            enhanced_job_id=enhanced_job_id,
+            enhanced_job_record=enhanced_job_record,
+            trigger=norm_trigger,
+        )
+        fin_props: dict[str, Any] = {
+            "outcome": status,
+            "reason": reason or "unknown",
+            "cutaway_count": cutaway_count,
+            "duration_ms": elapsed,
+            "aspect": aspect,
+            "template_id": template_id or "editorial",
+            "trigger": norm_trigger,
+        }
+        if auto_motion_mode:
+            fin_props["auto_motion_mode"] = auto_motion_mode
+        _emit_beta_event("automotion_beta_finished", fin_props)
+
+    scratch_dir = Path(tempfile.mkdtemp(prefix=f"ac-am-beta-{variant_id[:8]}-"))
+    enhanced_mp4: Path | None = None
+    try:
+        project_cancellation.checkpoint(project_id)
+        data = _j.store.read(project_id)
+        variant, orig_job, draft_dict = _find_variant_and_draft(data, variant_id)
+        draft = Draft.model_validate(draft_dict)
+        video = Path(_j.source(project_id))
+
+        orig_res = orig_job.get("result") or {}
+        if draft.aspect in ("portrait", "landscape"):
+            aspect = draft.aspect
+        else:
+            aspect = "landscape" if int(orig_res.get("width") or 0) > int(orig_res.get("height") or 0) else "portrait"
+        width, height = (1920, 1080) if aspect == "landscape" else (1080, 1920)
+        template_id = _resolve_variant_template_id(variant, orig_job, aspect)
+        template_digest = _compute_template_digest(template_id)
+
+        total_duration = sum(max(0.0, float(s.end) - float(s.start)) for s in draft.scenes)
+        total_frames = max(1, int(round(total_duration * AUTOMOTION_BETA_FPS)))
+
+        # 0. Zero-cost preflight checks before spending any LLM call or shot-solver work.
+        _update_automotion_beta_stage(project_id, variant_id, run_token, "analyzing")
+        if not _is_llm_ready():
+            _finish("fallback", "llm_not_configured")
+            return
+        if not _is_packaging_runtime_ready():
+            _finish("fallback", "missing_packaging_runtime")
+            return
+        if any(not bool(s.shot_states) for s in draft.scenes) and not _is_framing_runtime_ready():
+            _finish("fallback", "missing_framing_runtime")
+            return
+
+        # 1. Ensure real ShotFramingState + ProtectedRegion (including landscape!).
+        source_cues = _extract_source_cues(project_id, draft)
+        enriched_scenes = _ensure_scene_shot_states(video, draft, width=width, height=height, cues=source_cues)
+
+        # 2. Prepare AutoMotion Ink cutaways (side-effect free, <= 25s).
+        _update_automotion_beta_stage(project_id, variant_id, run_token, "designing")
+        from backend.services.studio.automotion import prepare_ink_cutaways
+        from backend.services.studio import packaging_html
+
+        caption_safe_rect = _caption_safe_rect_for_aspect(aspect)
+        base_revision = hashlib.sha256(
+            f"{project_id}:{variant_id}:{variant.get('render_job_id')}:{template_id}".encode("utf-8")
+        ).hexdigest()
+        clip_context = {
+            "base": {
+                "revision": base_revision,
+                "aspect": aspect,
+                "width": width,
+                "height": height,
+                "fps_num": AUTOMOTION_BETA_FPS,
+                "fps_den": 1,
+                "frames": total_frames,
+                "stage": "layered",
+                "capabilities": ["live", "cutaway"],
+                "plate_ref": f"plate_{variant_id}"[:80],
+                "matte_ref": None,
+                "caption_owner": "html_template",
+                "caption_enabled": bool(draft.subtitles),
+                "motion_allowed": True,
+                "locked_template": template_id,
+                "timing": "cue",
+            },
+            "scenes": enriched_scenes,
+            "source_cues": source_cues,
+            "template_id": template_id,
+            "template_digest": template_digest,
+            "caption_safe_rect": caption_safe_rect,
+            "language": draft.language or "zh",
+            "clip_title": draft.title or "",
+            "llm_policy": {
+                "max_calls": 1,
+                "timeout_s": AUTOMOTION_BETA_BUDGET_SEC,
+                "allow_cloud_llm": True,
+            },
+        }
+        llm_call = _make_single_shot_llm_call()
+        plan = prepare_ink_cutaways(
+            clip_context,
+            None,  # built-in profile for supported templates
+            llm_call,
+            budget_sec=AUTOMOTION_BETA_BUDGET_SEC,
+        )
+        prepare_receipt = plan.receipt.to_dict()
+        if plan.receipt.status != "enhanced":
+            _finish(plan.receipt.status, plan.receipt.reason)
+            return
+
+        # 3. Measure actual template occupancy in caption_only mode & render Ink cutaways.
+        _update_automotion_beta_stage(project_id, variant_id, run_token, "rendering")
+        project_cancellation.checkpoint(project_id)
+        safe_area = _j.template_export_kwargs(variant).get("safe_area") or "xiaohongshu"
+        overlay_packaging = _build_overlay_packaging(project_id, draft, template_id)
+        from backend.services.studio.overlay_fill import build_fill, paint_fill
+
+        base_fill = paint_fill(
+            build_fill(
+                overlay_packaging,
+                total_duration,
+                fps=AUTOMOTION_BETA_FPS,
+                safe_area=safe_area,
+                scenes=draft.scenes,
+                template=template_id,
+                word_timing=packaging_html.load_project_word_timing(project_id),
+                transcript=packaging_html.load_project_transcript(project_id),
+            ),
+            overlay_packaging,
+            template_id,
+        )
+        base_fill = {
+            **base_fill,
+            "canvas": {"width": width, "height": height},
+            "aspect": aspect,
+        }
+
+        def measure(direction):
+            windows = [
+                (int(a.start), int(a.end))
+                for a in direction.plan.actions
+                if getattr(a, "mode", None) != "live"
+            ]
+            return packaging_html.measure_template_occupancy(
+                template_id,
+                base_fill,
+                windows,
+                fps=AUTOMOTION_BETA_FPS,
+                caption_safe_rect=caption_safe_rect,
+            )
+
+        prepared = plan.render(measure=measure, folder=scratch_dir / "ink_cuts")
+        if prepared.status != "prepared" or not prepared.intervals:
+            export_receipt = {"status": prepared.status, "applied": False}
+            final_status = "kept_live" if prepared.status == "unsafe_composition" else "fallback"
+            _finish(final_status, prepared.status)
+            return
+
+        # 4. Render clean pre-caption layered live plate + single HTML caption overlay with caption_only intervals.
+        project_cancellation.checkpoint(project_id)
+        live_plate = _render_clean_layered_plate(
+            project_id,
+            video,
+            draft,
+            scratch_dir / "live_plate.mp4",
+            width=width,
+            height=height,
+            fps=AUTOMOTION_BETA_FPS,
+            total_frames=total_frames,
+        )
+
+        automotion_intervals = [
+            {
+                "start_frame": int(iv.start_frame),
+                "end_frame": int(iv.end_frame),
+                "caption_safe_rect": caption_safe_rect,
+            }
+            for iv in prepared.intervals
+        ]
+        features = dict((data.get("generation") or {}).get("features") or {})
+        features["pkg_templates_v1"] = True
+        overlay_job = packaging_html.prepare_overlay(
+            project_id,
+            template_id,
+            overlay_packaging,
+            total_duration,
+            features=features,
+            safe_area=safe_area,
+            scenes=draft.scenes,
+            canvas_size=(width, height),
+            automotion_intervals=automotion_intervals,
+        )
+        if overlay_job.path is None or not Path(overlay_job.path).is_file():
+            export_receipt = {
+                "status": "overlay_failed",
+                "applied": False,
+                "downgrade_reason": overlay_job.downgrade_reason,
+                "failure_reason": overlay_job.failure_reason,
+            }
+            _finish("fallback", "overlay_capture_failed")
+            return
+
+        # 5. Apply layered cutaway hook + unique single caption pass into a brand-new enhanced_job_id!
+        enhanced_job_id = uuid.uuid4().hex
+        studio_out = _j.store.directory(project_id) / "output" / "studio"
+        studio_out.mkdir(parents=True, exist_ok=True)
+        enhanced_mp4 = studio_out / f"{enhanced_job_id}.mp4"
+        substituted_plate = scratch_dir / "substituted_plate.mp4"
+
+        from backend.services.studio import audio as studio_audio
+
+        has_audio = bool(draft.original_audio and studio_audio.has_audio(video))
+        caption_meta: dict[str, Any] = {}
+
+        def caption_pass(plate_in: Path, out_mp4: Path) -> None:
+            # If the layered cutaway hook fell back to live_plate, short-circuit immediately
+            # so we never waste work or mask the real layered-hook fallback reason.
+            if Path(plate_in).resolve() == Path(live_plate).resolve():
+                return
+            caption_meta.update(
+                _composite_single_caption_pass(
+                    plate_in,
+                    out_mp4,
+                    overlay_path=Path(overlay_job.path),
+                    expected_frames=total_frames,
+                    has_audio=has_audio,
+                    project_id=project_id,
+                )
+            )
+
+        hook_result = _j.apply_layered_cutaway_hook(
+            live_plate_path=live_plate,
+            output_path=substituted_plate,
+            final_output_path=enhanced_mp4,
+            intervals=prepared.intervals,
+            clock={
+                "fps_num": AUTOMOTION_BETA_FPS,
+                "fps_den": 1,
+                "frames": total_frames,
+                "width": width,
+                "height": height,
+            },
+            stage="layered",
+            caption_owner="html_template",
+            enabled=True,
+            caption_pass_fn=caption_pass,
+        )
+        hook_applied = str(getattr(hook_result, "outcome", "") or "") == "applied"
+        export_receipt = {
+            "status": "enhanced" if hook_applied else "preserved",
+            "applied": hook_applied,
+            "outcome": str(getattr(hook_result, "outcome", "") or ""),
+            "reason": str(getattr(hook_result, "reason", "") or ""),
+            "interval_count": len(prepared.intervals),
+            **caption_meta,
+        }
+        if not hook_applied or not enhanced_mp4.is_file():
+            with suppress(OSError):
+                enhanced_mp4.unlink(missing_ok=True)
+            _finish("fallback", str(getattr(hook_result, "reason", "") or "hook_not_applied"))
+            return
+
+        enhanced_title = draft.title or orig_res.get("title") or ""
+        enhanced_job_record = {
+            "title": enhanced_title,
+            "revision": draft.revision,
+            "job_id": enhanced_job_id,
+            "draft_id": draft.id,
+            "status": "completed",
+            "automotion_beta": True,
+            "parent_variant_id": variant_id,
+            "source_job_id": variant.get("render_job_id"),
+            "snapshot": draft.model_dump(),
+            "result": {
+                "title": enhanced_title,
+                "duration": caption_meta.get("duration") or total_duration,
+                "width": caption_meta.get("width") or width,
+                "height": caption_meta.get("height") or height,
+                "warnings": [],
+                "template_render": {
+                    "template": template_id,
+                    "outcome": "completed",
+                    "downgraded": False,
+                },
+            },
+            "created_at": _j.store.now(),
+            "finished_at": _j.store.now(),
+        }
+        _finish(
+            "enhanced",
+            "ok",
+            active_version="enhanced",
+            cutaway_count=len(prepared.intervals),
+            enhanced_job_id=enhanced_job_id,
+            enhanced_job_record=enhanced_job_record,
+        )
+    except (
+        project_cancellation.JobStopped,
+        project_cancellation.ProjectDeleted,
+        project_cancellation.ServiceRestarted,
+    ):
+        if enhanced_mp4 is not None:
+            with suppress(OSError):
+                enhanced_mp4.unlink(missing_ok=True)
+        _finish("fallback", "cancelled")
+        raise
+    except Exception as error:  # noqa: BLE001 - never leave running or corrupt original variant
+        if enhanced_mp4 is not None:
+            with suppress(OSError):
+                enhanced_mp4.unlink(missing_ok=True)
+        raw_msg = str(error).strip()
+        err_detail = f"{type(error).__name__}: {raw_msg}"[:240] if raw_msg else type(error).__name__
+        logger.warning("AutoMotion Beta failed on %s/%s: %s", project_id, variant_id, err_detail)
+        export_receipt = {"status": "failed", "applied": False, "error": err_detail}
+        _finish("failed", studio_error_code(error) or "automotion_failed")
+    finally:
+        _unregister_active_run(run_token)
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+def _project_auto_motion_mode(
+    project_id: str,
+    data: dict[str, Any],
+    mode_override: Any = None,
+) -> str:
+    """Resolve effective `auto_motion_mode` (`top1` | `all` | `off`) for a project."""
+    from backend.services import automotion_settings
+
+    if mode_override is not None and str(mode_override).strip() != "":
+        return automotion_settings.effective_mode(mode_override)
+
+    # Check per-project override saved in studio.json (generation / plan.preferences).
+    for container in (
+        data.get("generation") if isinstance(data.get("generation"), dict) else None,
+        (data.get("plan") or {}).get("preferences") if isinstance(data.get("plan"), dict) else None,
+        data.get("plan") if isinstance(data.get("plan"), dict) else None,
+    ):
+        if isinstance(container, dict) and container.get("auto_motion_mode") is not None:
+            return automotion_settings.effective_mode(container.get("auto_motion_mode"))
+
+    # Also check project processing_config.smart_import.auto_motion_mode in DB when available.
+    try:
+        from backend.core.database import SessionLocal
+        from backend.models.project import Project
+
+        db = SessionLocal()
+        try:
+            proj = db.query(Project).filter(Project.id == project_id).first()
+            cfg = (proj.processing_config or {}) if proj is not None else {}
+            smart = cfg.get("smart_import") if isinstance(cfg, dict) else None
+            if isinstance(smart, dict) and smart.get("auto_motion_mode") is not None:
+                return automotion_settings.effective_mode(smart.get("auto_motion_mode"))
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - DB lookup is optional in unit/isolated tests
+        pass
+
+    return automotion_settings.effective_mode(None)
+
+
+def _variant_has_usable_speech(
+    project_id: str,
+    draft_dict: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Return `(has_subtitles, is_speaking_non_demo)` for progressive candidate ranking."""
+    try:
+        draft = Draft.model_validate(draft_dict)
+    except Exception:  # noqa: BLE001
+        return False, False
+    if not draft.subtitles:
+        return False, False
+    cues = _extract_source_cues(project_id, draft)
+    if not cues:
+        return False, False
+
+    has_demo_only = True
+    any_states = False
+    for scene in draft.scenes:
+        states = scene.shot_states or []
+        if states:
+            any_states = True
+            for st in states:
+                role = str(st.get("narrative_role") or "") if isinstance(st, dict) else ""
+                if role not in ("demo_slide", "screen_recording", "ppt", "slide", "screen"):
+                    has_demo_only = False
+                    break
+        else:
+            has_demo_only = False
+    is_speaking_non_demo = not (any_states and has_demo_only)
+    return True, is_speaking_non_demo
+
+
+def _select_progressive_candidates(
+    data: dict[str, Any],
+    project_id: str,
+    mode: str,
+) -> list[dict[str, Any]]:
+    """Select eligible completed variants for progressive auto-enhancement.
+
+    - ``off`` -> []
+    - ``top1`` -> [best_speaking_variant] ranked by (non_demo_speaking, score, display_order)
+    - ``all`` -> all eligible variants in display order
+    """
+    if mode == "off":
+        return []
+
+    _j = jobs_facade()
+    studio_out = _j.store.directory(project_id) / "output" / "studio"
+    jobs_by_id = {
+        j.get("job_id"): j
+        for j in (data.get("jobs") or [])
+        if isinstance(j, dict) and j.get("job_id")
+    }
+    drafts_by_id = {
+        d.get("id"): d
+        for d in (data.get("drafts") or [])
+        if isinstance(d, dict) and d.get("id")
+    }
+
+    eligible: list[tuple[int, bool, float, dict[str, Any], dict[str, Any]]] = []
+    for idx, variant in enumerate(data.get("output_variants") or []):
+        if not isinstance(variant, dict):
+            continue
+        if variant.get("status") != "completed":
+            continue
+        render_job_id = str(variant.get("render_job_id") or "").strip()
+        if not render_job_id:
+            continue
+        if not (studio_out / f"{render_job_id}.mp4").is_file():
+            continue
+        am = variant.get("automotion_beta")
+        if isinstance(am, dict):
+            if am.get("status") == "enhanced":
+                continue
+            if am.get("status") == "running" and not _is_zombie_running_state(am, _j.store.INSTANCE):
+                continue
+        orig_job = jobs_by_id.get(render_job_id) or {}
+        draft_dict = orig_job.get("snapshot") or drafts_by_id.get(variant.get("draft_id"))
+        if not isinstance(draft_dict, dict):
+            continue
+        has_subs, non_demo = _variant_has_usable_speech(project_id, draft_dict)
+        if not has_subs:
+            continue
+        raw_score = variant.get("score")
+        if raw_score is None:
+            raw_score = draft_dict.get("score")
+        try:
+            score = float(raw_score) if raw_score is not None else 0.0
+        except (TypeError, ValueError):
+            score = 0.0
+        eligible.append((idx, non_demo, score, variant, draft_dict))
+
+    if not eligible:
+        return []
+    if mode == "top1":
+        # Prefer non-demo speaking clips, then highest score, then earliest display order.
+        ranked = sorted(eligible, key=lambda row: (not row[1], -row[2], row[0]))
+        return [{"variant": ranked[0][3], "draft": ranked[0][4]}]
+    # `all`: preserve display order.
+    return [{"variant": row[3], "draft": row[4]} for row in eligible]
+
+
+def schedule_progressive_automotion(
+    project_id: str,
+    *,
+    mode_override: Any = None,
+) -> bool:
+    """Silently schedule background AutoMotion progressive enhancement after originals finish.
+
+    Zero-cost silent preflight: if mode is ``off`` or runtime/LLM preflight fails,
+    returns ``False`` without writing any ``automotion_beta`` state or error to any variant.
+    """
+    _j = jobs_facade()
+    try:
+        data = _j.store.read(project_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+    # Fast zero-DB, zero-subprocess check: must have source video and at least one real MP4 on disk.
+    try:
+        src = _j.source(project_id)
+        if src is None or not Path(src).is_file():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+
+    studio_out = _j.store.directory(project_id) / "output" / "studio"
+    has_rendered_mp4 = any(
+        isinstance(v, dict)
+        and v.get("status") == "completed"
+        and str(v.get("render_job_id") or "").strip()
+        and (studio_out / f"{str(v.get('render_job_id')).strip()}.mp4").is_file()
+        for v in (data.get("output_variants") or [])
+    )
+    if not has_rendered_mp4:
+        return False
+
+    mode = _project_auto_motion_mode(project_id, data, mode_override=mode_override)
+    if mode == "off":
+        return False
+
+    # Never duplicate dispatch for the same completed generation.
+    gen = data.get("generation") if isinstance(data.get("generation"), dict) else None
+    expected_created_at = gen.get("created_at") if isinstance(gen, dict) else None
+    if isinstance(gen, dict) and mode == "top1" and gen.get("automotion_auto_dispatched"):
+        return False
+    already_queued = set(gen.get("automotion_auto_queued_ids") or []) if isinstance(gen, dict) else set()
+
+    # Zero-cost silent preflight BEFORE touching any variant state.
+    if not _is_llm_ready() or not _is_packaging_runtime_ready():
+        return False
+
+    candidates = _select_progressive_candidates(data, project_id, mode)
+    if not candidates:
+        return False
+
+    # If any selected candidate lacks shot_states and framing runtime is missing, skip silently.
+    framing_ready = _is_framing_runtime_ready()
+    ready_ids: list[str] = []
+    for item in candidates:
+        scenes = item["draft"].get("scenes") or []
+        needs_framing = any(not bool((s or {}).get("shot_states")) for s in scenes if isinstance(s, dict))
+        if needs_framing and not framing_ready:
+            continue
+        vid = str(item["variant"].get("id") or "").strip()
+        if vid and vid not in already_queued:
+            ready_ids.append(vid)
+    if not ready_ids:
+        return False
+
+    # Atomically claim dispatch flag on the exact same generation (created_at guard).
+    claimed = False
+
+    def _claim(d):
+        nonlocal claimed
+        g = d.get("generation")
+        if isinstance(g, dict):
+            if g.get("created_at") != expected_created_at:
+                return
+            if mode == "top1" and g.get("automotion_auto_dispatched"):
+                return
+            queued = list(g.get("automotion_auto_queued_ids") or [])
+            new_ids = [vid for vid in ready_ids if vid not in queued]
+            if not new_ids:
+                return
+            queued.extend(new_ids)
+            g["automotion_auto_queued_ids"] = queued
+            g["automotion_auto_dispatched"] = True
+            ready_ids[:] = new_ids
+        else:
+            if expected_created_at is not None:
+                return
+            d["generation"] = {
+                "status": "completed",
+                "automotion_auto_dispatched": True,
+                "automotion_auto_queued_ids": list(ready_ids),
+            }
+        claimed = True
+
+    _j.store.change(project_id, _claim)
+    if not claimed:
+        return False
+
+    try:
+        _j.automotion_auto_executor.submit(
+            _j._run_progressive_automotion_batch,
+            project_id,
+            tuple(ready_ids),
+            mode,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - never fail delivered originals
+        logger.debug("Progressive AutoMotion submit failed on %s (%s)", project_id, type(exc).__name__)
+        return False
+
+
+def _run_progressive_automotion_batch(
+    project_id: str,
+    variant_ids: tuple[str, ...] | list[str],
+    mode: str,
+) -> None:
+    """Serially execute AutoMotion enhancement for queued variants (strict concurrency=1)."""
+    _j = jobs_facade()
+    with project_cancellation.bind(project_id):
+        for variant_id in variant_ids:
+            # Check cancellation & project existence between every clip.
+            try:
+                project_cancellation.checkpoint(project_id)
+                if not (_j.store.directory(project_id) / "metadata" / "studio.json").is_file():
+                    return
+            except (
+                project_cancellation.JobStopped,
+                project_cancellation.ProjectDeleted,
+                project_cancellation.ServiceRestarted,
+            ):
+                return
+            except Exception:  # noqa: BLE001
+                return
+
+            run_token = uuid.uuid4().hex
+            claimed_template = ""
+            should_run = False
+
+            def _claim_variant(data):
+                nonlocal claimed_template, should_run
+                try:
+                    variant, orig_job, draft_dict = _find_variant_and_draft(data, variant_id)
+                except Exception:  # noqa: BLE001
+                    return
+                existing = variant.get("automotion_beta")
+                if isinstance(existing, dict):
+                    if existing.get("status") == "enhanced":
+                        return
+                    if existing.get("status") == "running" and not _is_zombie_running_state(existing, _j.store.INSTANCE):
+                        return
+                aspect = str(draft_dict.get("aspect") or variant.get("aspect") or "portrait")
+                if aspect not in ("portrait", "landscape"):
+                    res = orig_job.get("result") or {}
+                    aspect = "landscape" if int(res.get("width") or 0) > int(res.get("height") or 0) else "portrait"
+                claimed_template = _resolve_variant_template_id(variant, orig_job, aspect)
+                prev_enhanced = existing.get("enhanced_job_id") if isinstance(existing, dict) else None
+                variant["automotion_beta"] = {
+                    "status": "running",
+                    "stage": "analyzing",
+                    "trigger": "auto",
+                    "active_version": "original",
+                    "enhanced_job_id": prev_enhanced,
+                    "reason": "",
+                    "cutaway_count": 0,
+                    "elapsed_ms": 0,
+                    "template_id": claimed_template,
+                    "prepare_receipt": {},
+                    "export_receipt": {},
+                    "updated_at": _j.store.now(),
+                    "instance": _j.store.INSTANCE,
+                    "instance_id": _j.store.INSTANCE,
+                    "_run_token": run_token,
+                }
+                should_run = True
+
+            try:
+                _j.store.change(project_id, _claim_variant)
+            except Exception:  # noqa: BLE001 - project may have been deleted
+                return
+            if not should_run:
+                continue
+            _register_active_run(run_token)
+
+            _emit_beta_event(
+                "automotion_beta_requested",
+                {
+                    "source_surface": "output_variant_card",
+                    "template_id": claimed_template,
+                    "trigger": "auto",
+                    "auto_motion_mode": mode,
+                },
+            )
+            try:
+                _j._run_automotion_beta_job(
+                    project_id,
+                    variant_id,
+                    run_token,
+                    trigger="auto",
+                    auto_motion_mode=mode,
+                )
+            except (
+                project_cancellation.JobStopped,
+                project_cancellation.ProjectDeleted,
+                project_cancellation.ServiceRestarted,
+            ):
+                _settle_automotion_beta(
+                    project_id,
+                    variant_id,
+                    run_token,
+                    status="fallback",
+                    active_version="original",
+                    reason="cancelled",
+                    cutaway_count=0,
+                    elapsed_ms=0,
+                    template_id=claimed_template,
+                    prepare_receipt={},
+                    export_receipt={},
+                    trigger="auto",
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - isolate single-clip failure & avoid stuck running
+                logger.debug(
+                    "Progressive AutoMotion skipped failed variant %s/%s (%s)",
+                    project_id,
+                    variant_id,
+                    type(exc).__name__,
+                )
+                with suppress(Exception):
+                    _settle_automotion_beta(
+                        project_id,
+                        variant_id,
+                        run_token,
+                        status="fallback",
+                        active_version="original",
+                        reason="automotion_failed",
+                        cutaway_count=0,
+                        elapsed_ms=0,
+                        template_id=claimed_template,
+                        prepare_receipt={},
+                        export_receipt={},
+                        trigger="auto",
+                    )
+                continue

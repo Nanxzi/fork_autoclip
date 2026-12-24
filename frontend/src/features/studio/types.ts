@@ -158,6 +158,19 @@ export interface RenderJob {
   preview_timeline?: ExportPreviewSpan[]
   qa?: QaReport | null
 }
+export type AutoMotionMode = 'top1' | 'all' | 'off'
+export interface AutoMotionBetaState {
+  status: 'idle' | 'running' | 'enhanced' | 'kept_live' | 'fallback' | 'failed'
+  active_version: 'original' | 'enhanced'
+  stage?: 'analyzing' | 'designing' | 'rendering' | ''
+  trigger?: 'auto' | 'manual'
+  enhanced_job_id?: string | null
+  reason?: string | null
+  cutaway_count?: number
+  elapsed_ms?: number
+  template_id?: string | null
+  updated_at?: string | null
+}
 export interface OutputVariant {
   id: string; draft_id: string; draft_revision: number; strategy_id: string; strategy_version: number
   branding: { outro_enabled: boolean; outro_version: string }
@@ -172,6 +185,7 @@ export interface OutputVariant {
   cover?: 'design' | 'ai' | null
   cover_job?: { job_id: string; status: 'queued' | 'running' | 'completed' | 'failed'; error?: string } | null
   qa?: QaReport | null
+  automotion_beta?: AutoMotionBetaState | null
 }
 export interface PostCopy { title: string; description: string; tags: string[]; language?: AudienceLanguage | null }
 export interface GenerationState {
@@ -257,6 +271,7 @@ export interface ImportOptions {
   motion_skin?: 'kinetic_frameless' | 'warm_paper_collage' | 'swiss_editorial'
   source_window?: SourceWindow | null
   skip_transcription?: boolean
+  auto_motion_mode?: AutoMotionMode
 }
 
 /** T2: first-success devices are nudged to process only the first 30 minutes. */

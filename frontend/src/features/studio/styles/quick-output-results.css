@@ -269,3 +269,611 @@
   }
 }
 
+.studio-automotion-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.studio-automotion-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+  padding: 7px 11px;
+  border: 1px solid var(--ac-line);
+  border-radius: var(--ac-radius-sm);
+  background: var(--ac-bg);
+  color: var(--ac-ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: border-color var(--ac-t-short) var(--ac-ease-out), background-color var(--ac-t-short) var(--ac-ease-out), opacity var(--ac-t-short) var(--ac-ease-out);
+}
+
+.studio-automotion-trigger__main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.studio-automotion-trigger__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-automotion-trigger__meta {
+  flex-shrink: 0;
+  color: var(--ac-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.studio-automotion-trigger:hover:not(:disabled) {
+  border-color: var(--ac-ink);
+  background: var(--ac-card);
+}
+
+.studio-automotion-trigger:disabled,
+.studio-automotion-trigger.is-running {
+  cursor: wait;
+  opacity: 0.78;
+}
+
+/* True Apple Intelligence Luminous Aura (AutoMotion Beta running state)
+ * Mounted on the full .studio-output-card so all 4 rounded corners breathe as one.
+ * Graphics rule: NEVER combine filter:blur() and mask-composite on the same element;
+ * outer wrapper applies Gaussian blur & organic breathing while inner ring masks the hole. */
+@property --am-aura-a {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@property --am-aura-b {
+  syntax: '<angle>';
+  initial-value: 140deg;
+  inherits: false;
+}
+
+@keyframes studio-am-aura-cw {
+  from { --am-aura-a: 0deg; }
+  to { --am-aura-a: 360deg; }
+}
+
+@keyframes studio-am-aura-ccw {
+  from { --am-aura-b: 500deg; }
+  to { --am-aura-b: 140deg; }
+}
+
+@keyframes studio-am-halo-ignite {
+  0% {
+    opacity: 0;
+    transform: scale(1.035);
+    filter: brightness(1.35);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes studio-am-halo-exhale {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+    filter: brightness(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.028);
+    filter: brightness(1);
+  }
+}
+
+@keyframes studio-am-halo-silent-exhale {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.018);
+  }
+}
+
+@keyframes studio-am-stage-pulse {
+  0% {
+    opacity: 0.78;
+    filter: blur(0.8px) brightness(1);
+  }
+  42% {
+    opacity: 1;
+    filter: blur(1.4px) brightness(1.42);
+  }
+  100% {
+    opacity: 0.78;
+    filter: blur(0.8px) brightness(1);
+  }
+}
+
+@keyframes studio-am-wash-breathe {
+  0%, 100% {
+    opacity: 0.48;
+    transform: scale(0.988);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.018);
+  }
+}
+
+@keyframes studio-am-ribbon-breathe {
+  0%, 100% {
+    opacity: 0.38;
+    transform: scale(1.008);
+  }
+  50% {
+    opacity: 0.92;
+    transform: scale(0.994);
+  }
+}
+
+@keyframes studio-am-card-ambient-light {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgba(188, 130, 243, 0.2),
+      0 8px 24px -10px rgba(141, 153, 255, 0.2),
+      0 4px 16px -6px rgba(255, 103, 120, 0.14);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgba(188, 130, 243, 0.38),
+      0 16px 40px -8px rgba(86, 204, 242, 0.32),
+      0 6px 26px -4px rgba(255, 186, 113, 0.24);
+  }
+}
+
+@keyframes studio-am-card-ambient-dark {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgba(188, 130, 243, 0.24),
+      0 10px 30px -8px rgba(141, 153, 255, 0.28),
+      0 4px 18px -4px rgba(255, 103, 120, 0.18);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgba(198, 134, 255, 0.48),
+      0 18px 48px -6px rgba(86, 204, 242, 0.42),
+      0 8px 30px -2px rgba(255, 186, 113, 0.3);
+  }
+}
+
+@keyframes studio-am-stage-text-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+    filter: blur(1.5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes studio-am-text-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+@keyframes studio-am-status-leave {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes studio-am-sweep {
+  0% {
+    opacity: 0;
+    transform: translate3d(-115%, 0, 0);
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(115%, 0, 0);
+  }
+}
+
+@keyframes studio-am-video-reveal {
+  from {
+    opacity: 0.84;
+    transform: scale(1.008);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes studio-am-toggle-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes studio-am-seg-sheen {
+  0% {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 0 rgba(188, 130, 243, 0);
+  }
+  40% {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 1px rgba(188, 130, 243, 0.45), 0 0 14px -2px rgba(86, 204, 242, 0.45);
+  }
+  100% {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 0 rgba(188, 130, 243, 0);
+  }
+}
+
+.studio-output-card {
+  position: relative;
+}
+
+.studio-output-card.is-automotion-glowing {
+  animation: studio-am-card-ambient-light 3.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  transition: box-shadow 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme='dark'] .studio-output-card.is-automotion-glowing {
+  animation: studio-am-card-ambient-dark 3.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.studio-automotion-halo {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+  opacity: 0;
+  will-change: opacity, transform, filter;
+  transition: opacity 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.studio-automotion-halo.is-active {
+  opacity: 1;
+  animation: studio-am-halo-ignite 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.studio-automotion-halo.is-exhaling {
+  animation: studio-am-halo-exhale 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+
+.studio-automotion-halo.is-exhaling.is-silent-exhale {
+  animation: studio-am-halo-silent-exhale 0.75s ease-out both;
+}
+
+.studio-automotion-halo.is-stage-pulsing .studio-automotion-halo__edge {
+  animation: studio-am-stage-pulse 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Layer 1: Atmospheric Inward Wash — outer blur(22px) + breathing; inner 6px masked ring */
+.studio-automotion-halo__wash {
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  pointer-events: none;
+  filter: blur(22px);
+  opacity: 0.62;
+  will-change: opacity, transform;
+  animation: studio-am-wash-breathe 3.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+[data-theme='dark'] .studio-automotion-halo__wash {
+  mix-blend-mode: screen;
+}
+
+.studio-automotion-halo__wash-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 6px;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--am-aura-a, 0deg),
+    #ff6778 0deg,
+    #ffba71 52deg,
+    #f5b9ea 104deg,
+    #bc82f3 158deg,
+    #8d99ff 212deg,
+    #56ccf2 266deg,
+    #c686ff 316deg,
+    #ff6778 360deg
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: studio-am-aura-cw 7.5s linear infinite;
+}
+
+/* Layer 2: Counter-Drifting Liquid Ribbon — outer blur(10px) + phase-offset breathing; inner 3.5px ring */
+.studio-automotion-halo__ribbon {
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  pointer-events: none;
+  filter: blur(10px);
+  opacity: 0.55;
+  will-change: opacity, transform;
+  animation: studio-am-ribbon-breathe 4.6s ease-in-out -1.6s infinite;
+}
+
+[data-theme='dark'] .studio-automotion-halo__ribbon {
+  mix-blend-mode: screen;
+}
+
+.studio-automotion-halo__ribbon-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 3.5px;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--am-aura-b, 140deg),
+    #56ccf2 0deg,
+    #c686ff 60deg,
+    #ff6778 122deg,
+    #ffba71 180deg,
+    #f5b9ea 238deg,
+    #bc82f3 298deg,
+    #56ccf2 360deg
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: studio-am-aura-ccw 8.5s linear infinite;
+}
+
+/* Layer 3: Featherweight Specular Edge — soft 0.8px filament hugging card corners */
+.studio-automotion-halo__edge {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  filter: blur(0.8px);
+  opacity: 0.78;
+}
+
+.studio-automotion-halo__edge-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--am-aura-a, 0deg),
+    #ff6778 0deg,
+    #ffba71 52deg,
+    #f5b9ea 104deg,
+    #bc82f3 158deg,
+    #8d99ff 212deg,
+    #56ccf2 266deg,
+    #c686ff 316deg,
+    #ff6778 360deg
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: studio-am-aura-cw 7.5s linear infinite;
+}
+
+/* Act 3A: Diagonal pearlescent sweep across video frame on enhanced completion */
+.studio-automotion-sweep {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 3;
+}
+
+.studio-automotion-sweep::before {
+  content: '';
+  position: absolute;
+  inset: -12%;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.22) 45%,
+    rgba(192, 132, 252, 0.28) 52%,
+    rgba(56, 189, 248, 0.22) 58%,
+    transparent 80%
+  );
+  mix-blend-mode: screen;
+  will-change: transform, opacity;
+  animation: studio-am-sweep 0.85s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.studio-variant-thumb.is-automotion-revealing .studio-variant-video {
+  animation: studio-am-video-reveal 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Borderless Apple Shimmer Text in bottom card slot (zero video occlusion) */
+.studio-automotion-status {
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.studio-automotion-status.is-leaving {
+  animation: studio-am-status-leave 0.45s ease-out both;
+}
+
+.studio-automotion-shimmer {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: transparent;
+  background: linear-gradient(
+    100deg,
+    var(--ac-muted) 0%,
+    var(--ac-muted) 34%,
+    var(--ac-ink) 50%,
+    var(--ac-muted) 66%,
+    var(--ac-muted) 100%
+  );
+  background-size: 240% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation:
+    studio-am-stage-text-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both,
+    studio-am-text-shimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-output-card.is-automotion-glowing,
+  .studio-automotion-halo.is-active,
+  .studio-automotion-halo.is-exhaling,
+  .studio-automotion-halo.is-stage-pulsing .studio-automotion-halo__edge,
+  .studio-automotion-halo__wash,
+  .studio-automotion-halo__wash-ring,
+  .studio-automotion-halo__ribbon,
+  .studio-automotion-halo__ribbon-ring,
+  .studio-automotion-halo__edge-ring,
+  .studio-automotion-sweep::before,
+  .studio-variant-thumb.is-automotion-revealing .studio-variant-video,
+  .studio-automotion-status.is-leaving,
+  .studio-automotion-shimmer,
+  .studio-automotion-toggle.is-just-revealed,
+  .studio-automotion-toggle.is-just-revealed .studio-automotion-seg.is-active {
+    animation: none;
+  }
+
+  .studio-automotion-shimmer {
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: var(--ac-muted);
+  }
+
+  .studio-automotion-halo.is-exhaling,
+  .studio-automotion-status.is-leaving,
+  .studio-automotion-sweep {
+    opacity: 0;
+  }
+}
+
+.studio-automotion-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-line);
+  color: var(--ac-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.studio-automotion-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--ac-line);
+  border-radius: 999px;
+  background: var(--ac-bg);
+  gap: 2px;
+}
+
+.studio-automotion-toggle.is-just-revealed {
+  animation: studio-am-toggle-reveal 0.48s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
+}
+
+.studio-automotion-toggle.is-just-revealed .studio-automotion-seg.is-active {
+  animation: studio-am-seg-sheen 0.95s ease-out 0.3s both;
+}
+
+.studio-automotion-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ac-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color var(--ac-t-short) var(--ac-ease-out), color var(--ac-t-short) var(--ac-ease-out);
+}
+
+.studio-automotion-seg:hover:not(:disabled):not(.is-active) {
+  color: var(--ac-ink);
+}
+
+.studio-automotion-seg.is-active {
+  background: var(--ac-card);
+  color: var(--ac-ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.studio-automotion-seg:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.studio-automotion-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--ac-bg);
+  color: var(--ac-muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.studio-automotion-note {
+  margin-top: 6px;
+}
+
