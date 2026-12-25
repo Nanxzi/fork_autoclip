@@ -36,6 +36,23 @@
     ]
   },
   "enums": {
+    "render_variant": [
+      "automotion_enhanced",
+      "packaging_only",
+      "raw"
+    ],
+    "rescreen_outcome": [
+      "success",
+      "empty",
+      "error"
+    ],
+    "angle_hint": [
+      "sharper_hook",
+      "golden_quote",
+      "practical_takeaway",
+      "different_topic",
+      "shorter_punchy"
+    ],
     "template_source": [
       "builtin",
       "installed",
@@ -683,6 +700,9 @@
           "status": "core"
         },
         "studio_rescreen": {
+          "status": "keep"
+        },
+        "studio_retry": {
           "status": "keep"
         },
         "studio_plan_update": {
@@ -1488,10 +1508,21 @@
         },
         "template": {
           "type": "string"
+        },
+        "framing": {
+          "type": "string"
+        },
+        "render_variant": {
+          "type": "string",
+          "enum": "render_variant"
+        },
+        "automotion_available": {
+          "type": "boolean"
         }
       },
       "enums": {
-        "matcher_version": "matcher_version"
+        "matcher_version": "matcher_version",
+        "render_variant": "render_variant"
       }
     },
     "studio_download_requested": {
@@ -1530,10 +1561,21 @@
         },
         "template": {
           "type": "string"
+        },
+        "framing": {
+          "type": "string"
+        },
+        "render_variant": {
+          "type": "string",
+          "enum": "render_variant"
+        },
+        "automotion_available": {
+          "type": "boolean"
         }
       },
       "enums": {
-        "matcher_version": "matcher_version"
+        "matcher_version": "matcher_version",
+        "render_variant": "render_variant"
       }
     },
     "studio_download_failed": {
@@ -1744,7 +1786,106 @@
     },
     "studio_output_played": {
       "status": "keep",
-      "domain": "studio"
+      "domain": "studio",
+      "optional_properties": {
+        "template": {
+          "type": "string"
+        },
+        "framing": {
+          "type": "string"
+        },
+        "render_variant": {
+          "type": "string",
+          "enum": "render_variant"
+        },
+        "automotion_available": {
+          "type": "boolean"
+        }
+      },
+      "enums": {
+        "render_variant": "render_variant"
+      }
+    },
+    "studio_output_play_ended": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "watch_duration_ms",
+        "completed_playback"
+      ],
+      "optional_properties": {
+        "clip_duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "watch_duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "watch_ratio": {
+          "type": "number",
+          "minimum": 0
+        },
+        "completed_playback": {
+          "type": "boolean"
+        },
+        "template": {
+          "type": "string"
+        },
+        "framing": {
+          "type": "string"
+        },
+        "render_variant": {
+          "type": "string",
+          "enum": "render_variant"
+        },
+        "automotion_available": {
+          "type": "boolean"
+        }
+      },
+      "enums": {
+        "render_variant": "render_variant"
+      }
+    },
+    "studio_rescreen_completed": {
+      "status": "keep",
+      "domain": "studio",
+      "required": [
+        "outcome"
+      ],
+      "optional_properties": {
+        "outcome": {
+          "type": "string",
+          "enum": "rescreen_outcome"
+        },
+        "angle_hint": {
+          "type": "string",
+          "enum": "angle_hint"
+        },
+        "reused_transcript": {
+          "type": "boolean"
+        },
+        "excluded_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rescreen_round": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "clip_count_after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "enums": {
+        "outcome": "rescreen_outcome",
+        "angle_hint": "angle_hint"
+      }
     },
     "studio_output_rated": {
       "status": "keep",

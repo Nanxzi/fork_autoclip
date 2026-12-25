@@ -304,14 +304,53 @@ def retry_command(project_id: str, body: RetryCommand, db: Session = Depends(get
     return {"ok": True, "analysis_run_id": run_id, "attempt": attempts.public(receipt) if receipt else None}
 
 
+class RescreenRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: float = Field(ge=0.0)
+    end: float = Field(gt=0.0)
+
+
+class RescreenRequest(BaseModel):
+    """Fast deduplicated clip re-selection reusing existing transcript (0 Whisper, 0 download)."""
+
+    model_config = ConfigDict(extra="forbid")
+    exclude_ranges: list[RescreenRange] | None = Field(default=None, max_length=64)
+    angle_hint: Literal[
+        "",
+        "sharper_hook",
+        "golden_quote",
+        "practical_takeaway",
+        "different_topic",
+        "shorter_punchy",
+    ] = ""
+    direction: str = Field(default="", max_length=200)
+    max_clips: int | None = Field(default=None, ge=1, le=12)
+
+
+@router.post("/{project_id}/rescreen")
+def rescreen_clips(project_id: str, body: RescreenRequest | None = None, db: Session = Depends(get_db)):
+    """Select a fresh batch of clips reusing the persisted transcript and excluding prior ranges."""
+    s = _studio()
+    s.project_or_404(project_id, db)
+    req = body or RescreenRequest()
+    excludes = [(r.start, r.end) for r in req.exclude_ranges] if req.exclude_ranges else None
+    return s.call(
+        s.jobs.rescreen_project,
+        project_id,
+        exclude_ranges=excludes,
+        angle_hint=req.angle_hint,
+        direction=req.direction,
+        max_clips=req.max_clips,
+    )
+
+
 @router.put("/{project_id}/plan")
 def correct_plan(project_id: str, body: ImportOptions, db: Session = Depends(get_db)):
     s = _studio()
     project = s.project_or_404(project_id, db)
     # Keep the check, requested preferences and job reservation atomic with other submissions.
     with s.store.lock:
-        if (s.store.recover(project_id).get("analysis") or {}).get("status") == "running":
-            raise HTTPException(409, "当前分析尚未结束，完成后可修改方案；已有草稿会保留")
+        recovered = s.store.recover(project_id)
         url = None
         try:
             s.jobs.source(project_id)
@@ -319,6 +358,9 @@ def correct_plan(project_id: str, body: ImportOptions, db: Session = Depends(get
             url = (project.project_metadata or {}).get("source_url")
             if not url:
                 raise HTTPException(404, "原素材不存在，请重新导入") from None
+        if (recovered.get("analysis") or {}).get("status") == "running":
+            # Cleanly supersede the active run instead of throwing HTTP 409 lock conflicts.
+            s.jobs.cancel_project(project_id)
         if not url:
             from backend.services.studio import preflight
 
@@ -560,16 +602,19 @@ def export_job_kit(project_id: str, job_id: str, db: Session = Depends(get_db)):
 @router.get("/{project_id}/output-variants/{variant_id}/kit")
 def output_variant_kit(project_id: str, variant_id: str, db: Session = Depends(get_db)):
     from backend.services.platform_strategy import platform_strategy
-    from backend.services.studio import publish_kit
+    from backend.services.studio import publish_kit, publishing
 
     s = _studio()
     s.project_or_404(project_id, db)
     db.close()
-    variant, job = _variant_job(project_id, variant_id)
-    cover, _ = publish_kit.cover_file(project_id, job["job_id"], variant["strategy_id"], variant_id)
-    post = variant.get("post") or {"title": (job.get("result") or {}).get("title", "")}
+    state = s.call(s.store.read, project_id)
+    variant, orig_job = _variant_job(project_id, variant_id)
+    active_job_id = publishing.active_variant_job_id(project_id, state, variant)
+    video_job = next((j for j in state.get("jobs", []) if j.get("job_id") == active_job_id), orig_job)
+    cover, _ = publish_kit.cover_file(project_id, orig_job["job_id"], variant["strategy_id"], variant_id)
+    post = variant.get("post") or {"title": (orig_job.get("result") or {}).get("title", "")}
     strategy = platform_strategy(variant["strategy_id"])
-    return _kit_response(project_id, job, cover, post, strategy.label, english=strategy.audience_language == "en")
+    return _kit_response(project_id, video_job, cover, post, strategy.label, english=strategy.audience_language == "en")
 
 
 def _kit_response(project_id, job, cover, post, label, *, english):

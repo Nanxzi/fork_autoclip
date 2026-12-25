@@ -12,7 +12,7 @@ import { studioApi, errorText, errorCode } from './api'
 import { trackAsrReadiness, trackAutoChoiceOverridden, trackImportPreviewShown, trackOneClickStarted, trackOneClickUndone, trackQuickOutputPlatforms } from '../../analytics/studio'
 import { telemetryId } from '../../analytics/workflow'
 import { featureSnapshot, flagAssigned, flagEnabled, flagValue, useFlag } from '../../analytics/flags'
-import TemplatePicker, { templateImportFields, type HtmlTemplateChoice } from './TemplatePicker'
+import TemplatePicker, { chosenTemplate, templateImportFields, type HtmlTemplateChoice } from './TemplatePicker'
 import { OutputCaptionsSwitch } from '../settings/OutputCaptionsSetting'
 import { OutputBrandingSwitch } from '../settings/OutputBrandingSetting'
 import StyleProbeLine from './StyleProbeLine'
@@ -81,12 +81,13 @@ function repairLabel(item: ReadinessIssue) {
 }
 
 
-function BrowserCookieControl({ browser, busy, onChange, assist, selectRef }: {
+function BrowserCookieControl({ browser, busy, onChange, assist, selectRef, onUploadLocal }: {
   browser: string
   busy: boolean
   onChange: (value: string) => void
   assist: boolean
   selectRef?: Ref<HTMLSelectElement>
+  onUploadLocal?: () => void
 }) {
   return <>
     <label className="studio-field" htmlFor={assist ? 'studio-browser-cookie' : undefined}>{t("使用浏览器登录状态")}
@@ -96,6 +97,18 @@ function BrowserCookieControl({ browser, busy, onChange, assist, selectRef }: {
       </select>
     </label>
     <p className="studio-muted">{assist ? t("还没有选择浏览器。选一个已登录的浏览器后再生成。这个浏览器如果正开着，请先完全退出，或换一个浏览器。") : t("仅在下载需要登录时选择，不会自动读取浏览器 Cookie。")}</p>
+    {assist && (
+      <div className="studio-source-blocked-escape" data-testid="source-blocked-not-ai-hint">
+        <p className="studio-muted">{t('studio.source_blocked.not_ai_hint')}</p>
+        {onUploadLocal && (
+          <div className="studio-actions" style={{ marginTop: 6 }}>
+            <Btn size="sm" data-testid="source-blocked-upload-local-btn" disabled={busy} onClick={onUploadLocal}>
+              {t('studio.source_blocked.upload_local')}
+            </Btn>
+          </div>
+        )}
+      </div>
+    )}
   </>
 }
 
@@ -238,7 +251,19 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
   const initialTemplate = useRef<HtmlTemplateChoice | undefined>(
     restored?.options?.html_template ?? (remembered && typeof readRememberedTemplate === 'function' ? (readRememberedTemplate() ?? undefined) : undefined),
   )
-  const [source, setSource] = useState<'link' | 'file' | 'replay'>(restored?.source || 'link')
+  const initialFileSource = (() => {
+    if (typeof window === 'undefined') return false
+    const search = window.location?.search || ''
+    const hash = window.location?.hash || ''
+    const check = (raw: string) => {
+      const q = (raw.startsWith('?') ? raw.slice(1) : raw).split('#')[0]
+      if (!q) return false
+      try { return new URLSearchParams(q).get('source') === 'file' } catch { return false }
+    }
+    const qIdx = hash.indexOf('?')
+    return check(search) || (qIdx >= 0 && check(hash.slice(qIdx)))
+  })()
+  const [source, setSource] = useState<'link' | 'file' | 'replay'>(restored?.source || (initialFileSource ? 'file' : 'link'))
   const [url, setUrl] = useState(() => {
     if (restored) return restored.url
     const incoming = reuse.current?.sourceUrl || reuse.current?.sourceMeta?.source_url
@@ -645,6 +670,13 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
       const status = errObj?.response?.status
       inspectTimedOut.current = status === 504 || errObj?.code === 'ECONNABORTED' || errObj?.code === 'ETIMEDOUT'
       const code = errorCode(e)
+      if (code && /^[a-z][a-z0-9_]{1,47}$/.test(code)) {
+        try {
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem('autoclip.feedback.recent_failure.v1', JSON.stringify({ errorCode: code, stage: 'ingest', at: Date.now() }))
+          }
+        } catch { /* ignore */ }
+      }
       const message = t(errorText(e))
       if (browserCookieRecovery(code, errorText(e))) {
         stageBrowserCookieRecovery(trimmed)
@@ -1233,7 +1265,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
         {(!collapseClassicPlatforms || platformOpen) && <PlatformPicker value={platforms} onChange={changePlatforms} disabled={busy}/>}
         {templatesOn && portraitChosen && <TemplatePicker visual={visualOn} disabled={busy} value={options.html_template} sourceKey={styleSourceKey} url={url} file={file} sourceKind={effectiveSource === 'file' ? (file ? 'file' : 'none') : (url.trim() ? 'link' : 'none')} onChange={changeTemplate}/>}
         {!templatesOn && portraitChosen && <div className="studio-field"><span>{t('竖版版式')}</span><Select aria-label={t('竖版版式')} disabled={busy} value={options.portrait_style || 'auto'} options={[{value:'auto',label:t('按平台默认')},{value:'interview',label:t('访谈式（人物窗口）')},{value:'podcast',label:t('播客式（满屏）')}]} onChange={portrait_style=>setOptions({...options,portrait_style})}/><small>{t('仅调整竖版布局，字幕与发布文案语言仍按平台。')}</small></div>}
-        {templatesOn && options.html_template === 'classic' && portraitChosen && <div className="studio-field"><span>{t('竖版版式')}</span><Select aria-label={t('竖版版式')} disabled={busy} value={options.portrait_style || 'auto'} options={[{value:'auto',label:t('按平台默认')},{value:'interview',label:t('访谈式（人物窗口）')},{value:'podcast',label:t('播客式（满屏）')}]} onChange={portrait_style=>setOptions({...options,portrait_style})}/><small>{t('仅调整竖版布局，字幕与发布文案语言仍按平台。')}</small></div>}
+        {templatesOn && chosenTemplate(options.html_template) === 'classic' && portraitChosen && <div className="studio-field"><span>{t('竖版版式')}</span><Select aria-label={t('竖版版式')} disabled={busy} value={options.portrait_style || 'auto'} options={[{value:'auto',label:t('按平台默认')},{value:'interview',label:t('访谈式（人物窗口）')},{value:'podcast',label:t('播客式（满屏）')}]} onChange={portrait_style=>setOptions({...options,portrait_style})}/><small>{t('仅调整竖版布局，字幕与发布文案语言仍按平台。')}</small></div>}
         <OutputCaptionsSwitch label={t('成片显示字幕')} hint={t('关闭后成片不带字幕。标题只在封面上，不会烧进视频。')} />
         <OutputBrandingSwitch label={t('自动添加品牌片尾')} hint={t('默认开启，为自动成片及修改后的导出添加 1.8 秒 AutoClip 动画。关闭后不影响已生成的视频。')} />
         <details className="studio-details"><summary>{t("有特别要求？（选填）")}</summary><label className="studio-field"><span className="studio-sr">{t("制作要求")}</span><input aria-label={t("制作要求")} placeholder={t("例如：保留完整观点或挑战过程")} maxLength={1000} value={options.instruction} disabled={busy} onChange={e=>setOptions({...options,instruction:e.target.value})}/></label></details>
@@ -1340,7 +1372,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
           onDismiss={() => { clearPreview(); setUrl(''); setPending(null); firstWindowDecided.current = false }}
         />}
         {platforms.includes('youtube_long') && <p className="studio-muted" role="note">{longFormNotice(longGate.durationSec, platforms)}</p>}
-        {assist && <details className="studio-details" open><summary>{t("下载遇到登录限制时")}</summary><BrowserCookieControl assist browser={browser} busy={busy} onChange={setBrowser} selectRef={browserRef} /></details>}
+        {assist && <details className="studio-details" open><summary>{t("下载遇到登录限制时")}</summary><BrowserCookieControl assist browser={browser} busy={busy} onChange={setBrowser} selectRef={browserRef} onUploadLocal={() => { setCookieAssistLocal(false); setError(''); setSource('file') }} /></details>}
         {pending && <div className="ac-undo" role="status"><span>{t('即将开始制作。')}</span><button type="button" className="ac-undo-action" onClick={undo}>{t('撤销')}</button></div>}
         <div className="studio-row studio-import-bottom"><div><span className="studio-muted">{t('会按所选平台自动制作，数量由素材内容决定。')}</span>{!hidePreferences && <button className="studio-link studio-preferences-link" disabled={busy} onClick={()=>setPreferences(true)}>{t("高级偏好")}</button>}</div>{!hidePrimaryCta && <Btn variant="cta" disabled={!settled} loading={busy} onClick={() => submit('button')}>{!settled ? t('正在确认导入条件…') : busy && activeRemote ? t('channels.directWorking') : busy ? t("正在生成") : replayOrigin ? t("replays.generate") : t("生成成片")}</Btn>}</div>
         <TranscriptionGatePrompt state={recovery} busy={busy} onInstall={() => recover.install()} onRetry={() => recover.retry()} onContinue={() => continueAfterRecovery(null)} navigate={openSettings} onAttach={() => subtitleInput.current?.click()}/>
@@ -1663,7 +1695,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
       )}
 
       {platforms.includes('youtube_long') && <p className="studio-muted ac-launcher-note" role="note">{longFormNotice(longGate.durationSec, platforms)}</p>}
-      {assist && <details className="studio-details" open><summary>{t("下载遇到登录限制时")}</summary><BrowserCookieControl assist browser={browser} busy={busy} onChange={setBrowser} selectRef={browserRef} /></details>}
+      {assist && <details className="studio-details" open><summary>{t("下载遇到登录限制时")}</summary><BrowserCookieControl assist browser={browser} busy={busy} onChange={setBrowser} selectRef={browserRef} onUploadLocal={() => { setCookieAssistLocal(false); setError(''); setSource('file') }} /></details>}
       {pending && <div className="ac-undo" role="status"><span>{t('即将开始制作。')}</span><button type="button" className="ac-undo-action" onClick={undo}>{t('撤销')}</button></div>}
       <TranscriptionGatePrompt state={recovery} busy={busy} onInstall={() => recover.install()} onRetry={() => recover.retry()} onContinue={() => continueAfterRecovery(null)} navigate={openSettings} onAttach={() => subtitleInput.current?.click()}/>
       {error && <p className="studio-error" role="alert">{error}</p>}
@@ -1856,7 +1888,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
           onChange={changeTemplate}
         />
       )}
-      {(!templatesOn || options.html_template === 'classic') && portraitChosen && (
+      {(!templatesOn || chosenTemplate(options.html_template) === 'classic') && portraitChosen && (
         <div className="studio-field">
           <span>{t('竖版版式')}</span>
           <Select
