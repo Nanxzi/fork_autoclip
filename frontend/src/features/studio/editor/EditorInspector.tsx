@@ -433,7 +433,7 @@ export default function EditorInspector({
                         onClick={() => selectTemplate(item.id)}
                       >
                         <div className={draftTemplateAspect === 'landscape' ? 'studio-wb-tpl-thumb-169' : 'studio-wb-tpl-thumb-916'}>
-                          <img src={posterForTemplate(item.id, item)} alt="" loading="lazy" />
+                          <img src={draftTemplateAspect === 'landscape' ? posterForTemplate(item.id, item, 'landscape') : posterForTemplate(item.id, item)} alt="" loading="lazy" />
                         </div>
                         <span className="studio-wb-tpl-name">{templateName(item)}</span>
                       </button>
@@ -907,11 +907,13 @@ export default function EditorInspector({
                   if (item.installed) {
                     selectTemplate(item.id)
                     setGalleryOpen(false)
+                  } else {
+                    void handleInstallAndSelect(item.id)
                   }
                 }}
               >
                 <div className={`studio-style-thumb ${draftTemplateAspect === 'landscape' ? 'studio-style-thumb--169' : 'studio-style-thumb--916'}`}>
-                  <img src={posterForTemplate(item.id, item)} alt="" loading="lazy" />
+                  <img src={draftTemplateAspect === 'landscape' ? posterForTemplate(item.id, item, 'landscape') : posterForTemplate(item.id, item)} alt="" loading="lazy" />
                   {!item.installed && (
                     <button
                       type="button"
@@ -922,7 +924,7 @@ export default function EditorInspector({
                         void handleInstallAndSelect(item.id)
                       }}
                     >
-                      {busy ? t('editing_style.installing') : t('editing_style.install')}
+                      {busy ? t('editing_style.installing') : `↓ ${t('styles_lib.action_get')}`}
                     </button>
                   )}
                 </div>

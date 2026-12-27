@@ -2742,6 +2742,10 @@
   "studio.workbench.resize_panels": "Ajuster la largeur des panneaux de montage",
   "studio.workbench.source_preview": "Lecture de la source",
   "studio.workbench.exported_preview": "Aperçu de l’export",
+  "studio.workbench.outdated_badge": "Obsolète",
+  "studio.workbench.export_preview_outdated": "Le brouillon contient des modifications non rendues — cet aperçu provient d’un export antérieur",
+  "studio.workbench.rerender_export_preview": "Appliquer et relancer le rendu",
+  "studio.workbench.apply_and_export_mp4": "Appliquer et exporter",
   "studio.workbench.subtitle_outside_export": "Ce sous-titre ne figure pas dans cet export.",
   "studio.workbench.strip_caption_punctuation": "Retirer la ponctuation finale",
   "studio.workbench.transcript_line_count": "Le clip compte {{expected}} sous-titres et le texte {{actual}} lignes. Gardez une ligne par sous-titre pour enregistrer automatiquement.",
@@ -3419,5 +3423,7 @@
   "editor.aspect_lock_16_9": "16:9 uniquement",
   "editor.aspect_lock_9_16": "9:16 uniquement",
   "editor.more_landscape_templates": "Plus en paysage →",
-  "editor.more_portrait_templates": "Plus en portrait →"
+  "editor.more_portrait_templates": "Plus en portrait →",
+  "styles_lib.dual_tab_landscape": "16:9 Paysage · {{name}}",
+  "styles_lib.dual_tab_portrait": "9:16 Portrait · {{name}}"
 }

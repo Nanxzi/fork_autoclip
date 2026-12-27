@@ -2742,6 +2742,10 @@
   "studio.workbench.resize_panels": "Breite der Editorbereiche ändern",
   "studio.workbench.source_preview": "Original abspielen",
   "studio.workbench.exported_preview": "Exportvorschau",
+  "studio.workbench.outdated_badge": "Veraltet",
+  "studio.workbench.export_preview_outdated": "Der Entwurf enthält ungerenderte Änderungen — diese Vorschau stammt aus einem früheren Export",
+  "studio.workbench.rerender_export_preview": "Änderungen anwenden & neu rendern",
+  "studio.workbench.apply_and_export_mp4": "Änderungen anwenden & exportieren",
   "studio.workbench.subtitle_outside_export": "Dieser Untertitel ist nicht im aktuellen Export enthalten.",
   "studio.workbench.strip_caption_punctuation": "Satzzeichen am Ende entfernen",
   "studio.workbench.transcript_line_count": "Der Clip hat {{expected}} Untertitel, der Text {{actual}} Zeilen. Eine Zeile pro Untertitel ermöglicht das automatische Speichern.",
@@ -3419,5 +3423,7 @@
   "editor.aspect_lock_16_9": "Nur 16:9",
   "editor.aspect_lock_9_16": "Nur 9:16",
   "editor.more_landscape_templates": "Mehr Querformat →",
-  "editor.more_portrait_templates": "Mehr Hochformat →"
+  "editor.more_portrait_templates": "Mehr Hochformat →",
+  "styles_lib.dual_tab_landscape": "16:9 Querformat · {{name}}",
+  "styles_lib.dual_tab_portrait": "9:16 Hochformat · {{name}}"
 }

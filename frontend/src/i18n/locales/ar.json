@@ -2742,6 +2742,10 @@
   "studio.workbench.resize_panels": "تغيير عرض لوحات المحرر",
   "studio.workbench.source_preview": "تشغيل الفيديو الأصلي",
   "studio.workbench.exported_preview": "معاينة الفيديو المصدّر",
+  "studio.workbench.outdated_badge": "قديم",
+  "studio.workbench.export_preview_outdated": "تحتوي المسودة على تعديلات غير مُصيَّرة — هذه المعاينة من تصدير سابق",
+  "studio.workbench.rerender_export_preview": "تطبيق التعديلات وإعادة التصيير",
+  "studio.workbench.apply_and_export_mp4": "تطبيق التعديلات والتصدير",
   "studio.workbench.subtitle_outside_export": "هذا الترجمة غير موجودة في النسخة المصدّرة الحالية.",
   "studio.workbench.strip_caption_punctuation": "إزالة علامات الترقيم الختامية",
   "studio.workbench.transcript_line_count": "يحتوي المقطع على {{expected}} عنصر ترجمة والنص على {{actual}} سطرًا. أبقِ سطرًا لكل عنصر ليُحفظ النص تلقائيًا.",
@@ -3419,5 +3423,7 @@
   "editor.aspect_lock_16_9": "16:9 فقط",
   "editor.aspect_lock_9_16": "9:16 فقط",
   "editor.more_landscape_templates": "المزيد من 16:9 →",
-  "editor.more_portrait_templates": "المزيد من 9:16 →"
+  "editor.more_portrait_templates": "المزيد من 9:16 →",
+  "styles_lib.dual_tab_landscape": "16:9 أفقي · {{name}}",
+  "styles_lib.dual_tab_portrait": "9:16 عمودي · {{name}}"
 }
