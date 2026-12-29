@@ -21,6 +21,7 @@ import { useEditorExport } from './editor/useEditorExport'
 import { useEditorPlayback } from './editor/useEditorPlayback'
 import { useEditorSubtitles } from './editor/useEditorSubtitles'
 import { useEditorFraming } from './editor/useEditorFraming'
+import { useSilenceTrim } from './editor/useSilenceTrim'
 import EditorTopbar from './editor/EditorTopbar'
 import EditorPanelDivider from './editor/EditorPanelDivider'
 import EditorStage from './editor/EditorStage'
@@ -158,6 +159,14 @@ function Editor({ projectId, draftId }: { projectId: string; draftId: string }) 
     draftRef,
     currentTimeRef: playback.currentTimeRef,
     publishJobId,
+    patch,
+  })
+
+  const { silenceTrim, trimSilences: handleTrimSilences, undoSilenceTrim: handleUndoSilenceTrim } = useSilenceTrim({
+    projectId,
+    draft,
+    draftRef,
+    framingBusy: framing.busy,
     patch,
   })
 
@@ -364,8 +373,11 @@ function Editor({ projectId, draftId }: { projectId: string; draftId: string }) 
             onPlaySubtitle={cue => playback.jumpSubtitle(cue, true)}
             onShot={setShot}
             framing={framing}
-            onAutoFrame={() => void autoFrame()}
+            onAutoFrame={() => { if (!silenceTrim.busy) void autoFrame() }}
             onInstallFraming={() => void installFraming()}
+            silenceTrim={silenceTrim}
+            onTrimSilences={() => void handleTrimSilences()}
+            onUndoSilenceTrim={handleUndoSilenceTrim}
             coverControl={currentJob?.status === 'completed' ? <ExportCover key={currentJob.job_id} projectId={projectId} job={currentJob} variant={coverVariant} currentTime={playback.inspectorTime} onCoverChanged={refresh} /> : undefined}
             onExportForCover={() => void exportAndSaveMp4()}
             exportBusy={exportBusy}

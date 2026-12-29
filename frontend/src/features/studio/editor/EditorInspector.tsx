@@ -30,7 +30,7 @@ import {
   useTemplateCatalog,
 } from '../templateCatalogClient'
 import TemplateCloneModal from '../TemplateCloneModal'
-import type { FramingState } from '../DraftSettingsPanel'
+import type { FramingState, SilenceTrimState } from '../DraftSettingsPanel'
 import { copyText } from '../outputShare'
 import FullTranscriptEditor from './FullTranscriptEditor'
 import { buildOpeningHeadlinePatch, captionKey, cuesInPlaybackOrder, cuesInScenes, formatOpeningHeadlineInput, formatTranscriptText, replaceTranscriptText, upsertEditableCueText, withoutEndingPunctuation, type SubtitlePreviewPosition } from './virtualTimeline'
@@ -75,6 +75,9 @@ export default function EditorInspector({
   framing,
   onAutoFrame,
   onInstallFraming,
+  silenceTrim,
+  onTrimSilences,
+  onUndoSilenceTrim,
   coverControl,
   onExportForCover,
   exportBusy,
@@ -107,6 +110,9 @@ export default function EditorInspector({
   framing: FramingState
   onAutoFrame: () => void
   onInstallFraming: () => void
+  silenceTrim?: SilenceTrimState
+  onTrimSilences?: () => void
+  onUndoSilenceTrim?: () => void
   coverControl?: React.ReactNode
   onExportForCover?: () => void
   exportBusy?: boolean
@@ -486,7 +492,7 @@ export default function EditorInspector({
                   <Row label={t('人物居中')}>
                     <div className="studio-actions">
                       {runtime === 'installed' && (
-                        <Btn size="sm" loading={framing.busy} disabled={framing.busy} onClick={onAutoFrame}>
+                        <Btn size="sm" loading={framing.busy} disabled={framing.busy || silenceTrim?.busy} onClick={onAutoFrame}>
                           {t(framing.busy ? '分析中…' : '自动取景')}
                         </Btn>
                       )}
@@ -529,7 +535,19 @@ export default function EditorInspector({
             </div>
 
             <div className="studio-wb-section">
-              <span className="studio-wb-sec-label">{t('画面标题')}</span>
+              {pkg ? (
+                <Row label={t('画面标题')}>
+                  <Switch
+                    size="small"
+                    data-testid="inspector-title-enabled-switch"
+                    aria-label={t('显示画面标题')}
+                    checked={pkg.title_enabled !== false}
+                    onChange={checked => patch({ packaging: { ...pkg, title_enabled: checked } })}
+                  />
+                </Row>
+              ) : (
+                <span className="studio-wb-sec-label">{t('画面标题')}</span>
+              )}
               <input
                 className="ac-input"
                 aria-label={t('画面标题')}
@@ -542,6 +560,65 @@ export default function EditorInspector({
                 }}
                 onBlur={() => setHeadlineTyping(null)}
               />
+            </div>
+
+            <div className="studio-wb-section">
+              <Row label={t('原声')} hint={t('关闭后成片静音。')}>
+                <Switch
+                  size="small"
+                  data-testid="inspector-original-audio-switch"
+                  aria-label={t('原声')}
+                  checked={draft.original_audio}
+                  onChange={checked => patch({ original_audio: checked })}
+                />
+              </Row>
+              {draft.original_audio && onTrimSilences && (
+                <Row
+                  stack
+                  label={t('去停顿')}
+                  hint={
+                    <span
+                      role={silenceTrim?.error ? 'alert' : 'status'}
+                      aria-live="polite"
+                      data-testid="inspector-silence-trim-status"
+                    >
+                      {silenceTrim?.busy ? t('正在检测画面中的长停顿…')
+                        : silenceTrim?.error ? silenceTrim.error
+                          : silenceTrim?.result
+                            ? (silenceTrim.result.removed_count > 0
+                              ? t('已剪掉 {{count}} 处长停顿，共省去 {{sec}} 秒。', {
+                                count: silenceTrim.result.removed_count,
+                                sec: silenceTrim.result.removed_sec.toFixed(1),
+                              })
+                              : t('当前片段已经很紧凑，没有明显长停顿。'))
+                            : t('自动剪掉口播中的长停顿与气口，保留自然换气，不影响字幕同步。')}
+                    </span>
+                  }
+                >
+                  <div className="studio-actions">
+                    <Btn
+                      size="sm"
+                      data-testid="inspector-trim-silences-btn"
+                      loading={silenceTrim?.busy}
+                      disabled={silenceTrim?.busy || framing.busy}
+                      onClick={onTrimSilences}
+                    >
+                      {t('一键去停顿')}
+                    </Btn>
+                    {silenceTrim?.canUndo && onUndoSilenceTrim && (
+                      <Btn
+                        size="sm"
+                        variant="text"
+                        data-testid="inspector-undo-silence-trim-btn"
+                        disabled={silenceTrim?.busy || framing.busy}
+                        onClick={onUndoSilenceTrim}
+                      >
+                        {t('还原停顿')}
+                      </Btn>
+                    )}
+                  </div>
+                </Row>
+              )}
             </div>
           </div>
         ) : tab === 'captions' ? (

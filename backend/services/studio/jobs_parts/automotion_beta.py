@@ -327,18 +327,40 @@ def _find_variant_and_draft(data: dict[str, Any], variant_id: str) -> tuple[dict
     return variant, orig_job, draft_dict
 
 
+def _automotion_flag_enabled(data: dict[str, Any] | None, *, features_override: dict[str, Any] | None = None) -> bool:
+    """Enforce ``studio_automotion_beta_v1`` across saved project snapshot, caller snapshot, and live env."""
+    from backend.services.studio.features import automotion_beta_enabled
+
+    if isinstance(features_override, dict) and not automotion_beta_enabled(features_override):
+        return False
+    gen = data.get("generation") if isinstance(data, dict) and isinstance(data.get("generation"), dict) else None
+    saved_features = gen.get("features") if isinstance(gen, dict) and isinstance(gen.get("features"), dict) else None
+    return automotion_beta_enabled(saved_features)
+
+
 def request_automotion_beta(
     project_id: str,
     variant_id: str,
     *,
     trigger: str = "manual",
     auto_motion_mode: str | None = None,
+    features: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Opt-in trigger for AutoMotion Beta on a completed output variant.
 
     Idempotent when already running. Never mutates `variant['render_job_id']`.
     """
     _j = jobs_facade()
+    pre_data: dict[str, Any] | None = None
+    try:
+        pre_data = _j.store.read(project_id)
+    except Exception:  # noqa: BLE001
+        pre_data = None
+    if not _automotion_flag_enabled(pre_data, features_override=features):
+        raise UserFacingError(
+            "AI 动态图解功能当前已关闭，暂不可用",
+            code="validation",
+        )
     norm_trigger = trigger if trigger in AUTOMOTION_BETA_TRIGGERS else "manual"
     # Validate source video exists before claiming the run.
     source_video = _j.source(project_id)
@@ -351,6 +373,11 @@ def request_automotion_beta(
 
     def claim(data):
         nonlocal started_new, resolved_template
+        if not _automotion_flag_enabled(data, features_override=features):
+            raise UserFacingError(
+                "AI 动态图解功能当前已关闭，暂不可用",
+                code="validation",
+            )
         variant, orig_job, draft_dict = _find_variant_and_draft(data, variant_id)
         aspect = str(draft_dict.get("aspect") or variant.get("aspect") or "portrait")
         if aspect not in ("portrait", "landscape"):
@@ -849,6 +876,30 @@ def _render_clean_layered_plate(
         ]
         if isinstance(built, tuple) and len(built) == 2 and built[0] and built[1]:
             graph, last = built
+            graph = (
+                graph.replace(
+                    f"[fg]scale={width}:-2,setsar=1[fg2]",
+                    f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[fg2]",
+                )
+                .replace(
+                    f"[fg]scale={width}:-2[fg2]",
+                    f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fg2]",
+                )
+            )
+            if req.layout == "crop":
+                from backend.services.studio.framing import layout_filter, on_cut_frames
+
+                lf = layout_filter(on_cut_frames(scene), draft.crop_x, width, height)
+                graph = (
+                    graph.replace(
+                        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1[base]",
+                        lf,
+                    )
+                    .replace(
+                        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}[base]",
+                        lf,
+                    )
+                )
             cmd.extend(
                 [
                     "-filter_complex",
@@ -899,9 +950,11 @@ def _render_clean_layered_plate(
     if len(scene_files) == 1:
         raw_plate = scene_files[0]
     else:
+        from backend.services.studio.packaging_html import concat_quote
+
         concat_list = dest_path.parent / "plate_concat.txt"
         concat_list.write_text(
-            "\n".join(f"file '{p.as_posix()}'" for p in scene_files) + "\n",
+            "\n".join(f"file {concat_quote(p)}" for p in scene_files) + "\n",
             encoding="utf-8",
         )
         raw_plate = dest_path.parent / "plate_joined.mp4"
@@ -1147,7 +1200,9 @@ def _run_automotion_beta_job(
         project_cancellation.checkpoint(project_id)
         data = _j.store.read(project_id)
         variant, orig_job, draft_dict = _find_variant_and_draft(data, variant_id)
-        draft = Draft.model_validate(draft_dict)
+        from backend.services.studio.models import sanitize_draft_dict
+
+        draft = Draft.model_validate(sanitize_draft_dict(draft_dict))
         video = Path(_j.source(project_id))
 
         orig_res = orig_job.get("result") or {}
@@ -1248,6 +1303,9 @@ def _run_automotion_beta_job(
                 template=template_id,
                 word_timing=packaging_html.load_project_word_timing(project_id),
                 transcript=packaging_html.load_project_transcript(project_id),
+                strip_caption_punctuation=draft.strip_caption_punctuation,
+                subtitle_mode=draft.subtitle_mode,
+                caption_appearance=draft.caption_appearance,
             ),
             overlay_packaging,
             template_id,
@@ -1310,6 +1368,9 @@ def _run_automotion_beta_job(
             features=features,
             safe_area=safe_area,
             scenes=draft.scenes,
+            strip_caption_punctuation=draft.strip_caption_punctuation,
+            subtitle_mode=draft.subtitle_mode,
+            caption_appearance=draft.caption_appearance,
             canvas_size=(width, height),
             automotion_intervals=automotion_intervals,
         )
@@ -1497,6 +1558,9 @@ def _project_auto_motion_mode(
     mode_override: Any = None,
 ) -> str:
     """Resolve effective `auto_motion_mode` (`top1` | `all` | `off`) for a project."""
+    if not _automotion_flag_enabled(data):
+        return "off"
+
     from backend.services import automotion_settings
 
     if mode_override is not None and str(mode_override).strip() != "":
@@ -1537,7 +1601,9 @@ def _variant_has_usable_speech(
 ) -> tuple[bool, bool]:
     """Return `(has_subtitles, is_speaking_non_demo)` for progressive candidate ranking."""
     try:
-        draft = Draft.model_validate(draft_dict)
+        from backend.services.studio.models import sanitize_draft_dict
+
+        draft = Draft.model_validate(sanitize_draft_dict(draft_dict))
     except Exception:  # noqa: BLE001
         return False, False
     if not draft.subtitles:
@@ -1574,7 +1640,7 @@ def _select_progressive_candidates(
     - ``top1`` -> [best_speaking_variant] ranked by (non_demo_speaking, score, display_order)
     - ``all`` -> all eligible variants in display order
     """
-    if mode == "off":
+    if mode == "off" or not _automotion_flag_enabled(data):
         return []
 
     _j = jobs_facade()
@@ -1702,6 +1768,9 @@ def schedule_progressive_automotion(
         if isinstance(gen_now, dict) and gen_now.get("automotion_auto_pending"):
             _clear_automotion_auto_pending(project_id)
         return False
+
+    if not _automotion_flag_enabled(data):
+        return _bail()
 
     # Fast zero-DB, zero-subprocess check: must have source video and at least one real MP4 on disk.
     try:
@@ -1848,6 +1917,8 @@ def _run_progressive_automotion_batch(
 
                     def _claim_variant(data):
                         nonlocal claimed_template, should_run
+                        if not _automotion_flag_enabled(data):
+                            return
                         try:
                             variant, orig_job, draft_dict = _find_variant_and_draft(data, variant_id)
                         except Exception:  # noqa: BLE001

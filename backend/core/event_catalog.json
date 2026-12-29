@@ -2535,6 +2535,54 @@
           "description": "Version selected by the user on the output variant card."
         }
       }
+    },
+    "chatgpt_oauth_started": {
+      "status": "keep",
+      "domain": "settings",
+      "required": [],
+      "properties": {
+        "surface": {
+          "type": "string",
+          "enum": [
+            "settings",
+            "onboarding"
+          ],
+          "description": "UI surface that initiated ChatGPT OAuth sign-in."
+        }
+      }
+    },
+    "chatgpt_oauth_finished": {
+      "status": "keep",
+      "domain": "settings",
+      "required": [
+        "outcome",
+        "callback_received"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "success",
+            "error",
+            "cancelled",
+            "expired"
+          ],
+          "description": "Terminal outcome of a ChatGPT OAuth sign-in attempt."
+        },
+        "error_code": {
+          "type": "string",
+          "description": "Sanitized SIWC machine-readable error/reason code (zero PII)."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock duration of the OAuth sign-in attempt in milliseconds."
+        },
+        "callback_received": {
+          "type": "boolean",
+          "description": "Whether the local loopback callback listener actually received the browser redirect."
+        }
+      }
     }
   }
 }
