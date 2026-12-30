@@ -1,9 +1,10 @@
 import type { CoverDesign, CoverView } from '../../publish/coverApi'
 import { captureBusinessEvent } from '../../analytics/posthog'
+import { beginExperience } from '../../analytics/experience'
 import { safeStudioProperties, telemetryId, type AttemptReceipt, type Properties } from '../../analytics/workflow'
 import { observeStudioOperation, studioImportProperties, studioGoals, observeStudioWorkspace } from '../../analytics/studio'
 import { workflow } from '../../analytics/observer'
-import api from '../../services/api'
+import api, { settingsApi } from '../../services/api'
 import type { ImportReadiness } from './importReadiness'
 import { probeConfig } from './transcriptionRecovery'
 import { AutoMotionBetaState, Draft, Workspace, RenderJob, Language, CandidateList, ImportOptions, Goal, AnalysisMode, AnalysisPreferences, SubtitleCue, FramingStatus, AutoFrameResult, PlatformStrategySummary, OutputVariant, PostCopy, HookPackage } from './types'
@@ -57,7 +58,7 @@ export const studioApi = {
   framingInstall: (): Promise<FramingStatus & { started: boolean }> => observeStudioOperation('studio_framing_install', () => api.post('/studio/framing/install'), (_result, props) => workflow.watch('framing-runtime', 'runtime', undefined, undefined, props, true)),
   packagingStatus: (): Promise<FramingStatus> => api.get('/studio/packaging/status'),
   packagingInstall: (): Promise<FramingStatus & { started?: boolean }> => api.post('/studio/packaging/install'),
-  autoFrame: (pid: string, draft: Draft, trigger: 'auto' | 'manual' | 'portrait_preset' = 'manual'): Promise<AutoFrameResult> => observeStudioOperation('studio_auto_frame', () => api.post(`/studio/${pid}/auto-frame`, draft, { timeout: 120000 }), (result: AutoFrameResult, props) => {
+  autoFrame: (pid: string, draft: Draft, trigger: 'auto' | 'manual' | 'portrait_preset' = 'manual', signal?: AbortSignal): Promise<AutoFrameResult> => observeStudioOperation('studio_auto_frame', () => api.post(`/studio/${pid}/auto-frame`, draft, { timeout: 300000, ...(signal ? { signal } : {}) }), (result: AutoFrameResult, props) => {
     const framed = result.scenes.filter(s => s.crop_x !== null).length
     captureBusinessEvent('studio_auto_frame_finished', safeStudioProperties({ ...props, outcome: 'completed', framing_outcome: framed ? 'framed' : 'no_detection', framed_count: framed, scene_count: result.scenes.length, fit_count: result.scenes.reduce((n,s) => n + s.fit_shots, 0) }))
   }, { ...workflow.context(pid), trigger, ...draftProperties(draft) }),
@@ -176,6 +177,21 @@ signal); every HTTP answer (even a 500) is seen. */
     api.post(`/studio/${pid}/output-variants/${variantId}/automotion`),
   switchAutoMotionVersion: (pid: string, variantId: string, version: 'original' | 'enhanced'): Promise<{ variant_id: string; automotion_beta: AutoMotionBetaState }> =>
     api.put(`/studio/${pid}/output-variants/${variantId}/automotion/version`, { version }),
+  getOutputBranding: (): Promise<boolean> =>
+    settingsApi.getOutputBranding().then(settings => settings.enabled),
+  setOutputBranding: (enabled: boolean): Promise<boolean> => {
+    const finish = beginExperience('output_branding_save', { section: 'app', brand_outro_enabled: enabled })
+    return settingsApi.setOutputBranding(enabled).then(
+      settings => {
+        finish('completed', { brand_outro_enabled: settings.enabled })
+        return settings.enabled
+      },
+      error => {
+        finish('failed', {}, error)
+        throw error
+      },
+    )
+  },
   get: async (pid: string, signal?: AbortSignal): Promise<Workspace> => {
     const snapshot = await observeStudioWorkspace(pid, () => api.get(`/studio/${pid}`, { signal }) as Promise<Workspace>)
     noteWorkspaceCompletion(pid, snapshot)

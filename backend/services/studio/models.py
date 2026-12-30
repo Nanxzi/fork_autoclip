@@ -136,11 +136,32 @@ class PackagingCue(BaseModel):
     speaker: str = Field(default='', max_length=40)
     emoji_topic: str | None = Field(default=None, max_length=24, exclude_if=lambda value: value is None)
     emoji: str | None = Field(default=None, max_length=16, exclude_if=lambda value: value is None)
+    paired_screens: list[dict[str, Any]] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode='before')
     @classmethod
     def drop_removed_caption_identity(cls, value):
         return _without_removed_caption_keys(value, frozenset({'source_id', 'manually_edited'}))
+
+    @field_validator('paired_screens')
+    @classmethod
+    def validate_paired_screen_timestamps(cls, value):
+        if value is None:
+            return value
+        import math
+        for idx, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise ValueError(f'paired_screens[{idx}] must be a dict')
+            for key in ('t0', 't1'):
+                if key in item and item[key] is not None:
+                    raw = item[key]
+                    try:
+                        finite = not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(float(raw))
+                    except OverflowError:
+                        finite = False
+                    if not finite:
+                        raise ValueError(f'paired_screens[{idx}].{key} must be a finite number')
+        return value
 
 
 class PackagingSpeaker(BaseModel):
@@ -360,8 +381,9 @@ class Draft(BaseModel):
 def sanitize_draft_dict(value: dict) -> dict:
     """Strip non-Draft metadata extras (e.g. rescreen score/reason) and clamp overlong text fields.
 
-    Used at internal persisted/derived draft validation boundaries so strict ``extra='forbid'``
-    never crashes on benign metadata keys or minor LLM length drift (Sentry PYTHON-FASTAPI-F6/FB).
+    Used at persisted/editor draft validation boundaries so strict ``extra='forbid'``
+    never rejects benign metadata keys or minor LLM length drift (Sentry PYTHON-FASTAPI-F6/FB,
+    studio_draft_save_request_failed 7ms 422s).
     """
     if not isinstance(value, dict):
         return value
@@ -378,18 +400,62 @@ def sanitize_draft_dict(value: dict) -> dict:
     elif isinstance(raw_hook, str) and len(raw_hook) > 120:
         cleaned['hook'] = raw_hook[:120]
     if isinstance(cleaned.get('scenes'), list):
+        scene_fields = set(Scene.model_fields)
+        crop_point_fields = set(CropPoint.model_fields)
         clean_scenes = []
         for sc in cleaned['scenes']:
             if isinstance(sc, dict):
-                sc_copy = dict(sc)
+                sc_copy = {k: v for k, v in sc.items() if k in scene_fields}
                 if isinstance(sc_copy.get('label'), str) and len(sc_copy['label']) > 120:
                     sc_copy['label'] = sc_copy['label'][:120]
                 if isinstance(sc_copy.get('evidence'), str) and len(sc_copy['evidence']) > 1000:
                     sc_copy['evidence'] = sc_copy['evidence'][:1000]
+                if isinstance(sc_copy.get('crop_track'), list):
+                    sc_copy['crop_track'] = [
+                        {k: v for k, v in pt.items() if k in crop_point_fields}
+                        if isinstance(pt, dict) else pt
+                        for pt in sc_copy['crop_track']
+                    ]
                 clean_scenes.append(sc_copy)
             else:
                 clean_scenes.append(sc)
         cleaned['scenes'] = clean_scenes
+    if isinstance(cleaned.get('packaging'), dict):
+        pkg_fields = set(Packaging.model_fields)
+        cue_fields = set(PackagingCue.model_fields)
+        pkg = {k: v for k, v in cleaned['packaging'].items() if k in pkg_fields}
+        if isinstance(pkg.get('title_lines'), list):
+            pkg['title_lines'] = [
+                line.strip()[:40]
+                for line in pkg['title_lines']
+                if isinstance(line, str) and line.strip()
+            ][:2]
+        if isinstance(pkg.get('kicker'), str) and len(pkg['kicker']) > 16:
+            pkg['kicker'] = pkg['kicker'][:16]
+        if isinstance(pkg.get('deck'), str) and len(pkg['deck']) > 80:
+            pkg['deck'] = pkg['deck'][:80]
+        if isinstance(pkg.get('issue'), str) and len(pkg['issue']) > 80:
+            pkg['issue'] = pkg['issue'][:80]
+        if isinstance(pkg.get('cues'), list):
+            clean_cues = []
+            for cue in pkg['cues']:
+                if isinstance(cue, dict):
+                    c = {k: v for k, v in cue.items() if k in cue_fields}
+                    if isinstance(c.get('text'), str) and len(c['text']) > 600:
+                        c['text'] = c['text'][:600]
+                    if isinstance(c.get('original'), str) and len(c['original']) > 900:
+                        c['original'] = c['original'][:900]
+                    if isinstance(c.get('source_text'), str) and len(c['source_text']) > 900:
+                        c['source_text'] = c['source_text'][:900]
+                    if isinstance(c.get('emphasis'), str) and len(c['emphasis']) > 30:
+                        c['emphasis'] = c['emphasis'][:30]
+                    if isinstance(c.get('speaker'), str) and len(c['speaker']) > 40:
+                        c['speaker'] = c['speaker'][:40]
+                    clean_cues.append(c)
+                else:
+                    clean_cues.append(cue)
+            pkg['cues'] = clean_cues
+        cleaned['packaging'] = pkg
     return cleaned
 
 class CreateDraft(BaseModel):

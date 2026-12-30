@@ -3,6 +3,7 @@
 import itertools
 import math
 import re
+import threading
 import unicodedata
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
@@ -119,12 +120,237 @@ class Cut:
     count: int = 0
 
 
+_HARMLESS_TOP_KEYS = frozenset({
+    "notes", "note", "explanation", "summary", "reasoning", "thought", "thoughts",
+    "title", "confidence", "comment", "comments",
+})
+_HARMLESS_SCENE_KEYS = frozenset({
+    "title", "notes", "note", "confidence", "description", "summary", "explanation", "comment",
+})
+_HARMLESS_BEAT_KEYS = frozenset({
+    "notes", "note", "index", "id", "comment",
+})
+
+_LIMIT_PREFIX_RE = re.compile(
+    r"(?:\b(?:up to|about|nearly|over|around|at most|at least|less than|more than|roughly|under|almost)"
+    r"|(?:最多|最少|至多|至少|约|近|最高|最低|超过|不到|高达)(?:增长|下降|达到)?|[+<>=−~%-])$",
+    re.IGNORECASE,
+)
+_UNIT_SUFFIX_RE = re.compile(
+    r"^(?:亿元|万元|千元|美元|人民币|欧元|英镑|日元|港元|个百分点|百分点|%|％|[万千亿]|(?:million|billion|percent|thousand|years?|plus)\b)",
+    re.IGNORECASE,
+)
+
+
+_ALLOWED_SCENE_KEYS = frozenset(Scene.model_fields.keys()) | _HARMLESS_SCENE_KEYS
+_ALLOWED_BEAT_KEYS = frozenset(Beat.model_fields.keys()) | _HARMLESS_BEAT_KEYS
+
+
+def _scene_has_disallowed_keys(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if any(k not in _ALLOWED_SCENE_KEYS for k in item):
+        return True
+    beats = item.get("beats")
+    if isinstance(beats, list):
+        for b in beats:
+            if isinstance(b, dict) and any(k not in _ALLOWED_BEAT_KEYS for k in b):
+                return True
+    return False
+
+
+def _sanitize_decision_payload(raw: object) -> tuple[object, bool]:
+    """Tier 1 deterministic schema hygiene (zero hallucination, strict allowlist stripping).
+
+    Never strips unknown security-sensitive keys (e.g. ``code``, ``script``, ``html``).
+    Returns ``(sanitized_payload, repaired)``.
+    """
+    if not isinstance(raw, dict) or "scenes" not in raw or not isinstance(raw.get("scenes"), list):
+        return raw, False
+    repaired = False
+    out = dict(raw)
+    for k in list(out.keys()):
+        if k in _HARMLESS_TOP_KEYS:
+            out.pop(k)
+            repaired = True
+
+    if "opening" in out and out["opening"] in ({}, "", False):
+        out["opening"] = None
+        repaired = True
+
+    raw_scenes = out["scenes"]
+    if 2 < len(raw_scenes) <= 6 and not any(_scene_has_disallowed_keys(s) for s in raw_scenes[2:]):
+        raw_scenes = raw_scenes[:2]
+        repaired = True
+
+    clean_scenes = []
+    for item in raw_scenes:
+        if not isinstance(item, dict):
+            clean_scenes.append(item)
+            continue
+        sc = dict(item)
+        for k in list(sc.keys()):
+            if k in _HARMLESS_SCENE_KEYS:
+                sc.pop(k)
+                repaired = True
+
+        # Clean beats first so we know beat count for relation/emphasis alignment
+        raw_beats = sc.get("beats")
+        if isinstance(raw_beats, list):
+            clean_beats = []
+            for b in raw_beats:
+                if not isinstance(b, dict):
+                    clean_beats.append(b)
+                    continue
+                bd = dict(b)
+                for k in list(bd.keys()):
+                    if k in _HARMLESS_BEAT_KEYS:
+                        bd.pop(k)
+                        repaired = True
+                if "detail" in bd and bd["detail"] != "":
+                    bd["detail"] = ""
+                    repaired = True
+                if isinstance(bd.get("label"), str):
+                    stripped = bd["label"].strip().strip('"\'“”‘’「」『』`').strip()
+                    if stripped and stripped != bd["label"]:
+                        bd["label"] = stripped
+                        repaired = True
+                clean_beats.append(bd)
+            sc["beats"] = clean_beats
+
+        # Normalize slash kind before relation inference
+        raw_kind = sc.get("kind")
+        if isinstance(raw_kind, str) and "/" in raw_kind:
+            parts = raw_kind.split("/")
+            if len(parts) == 2 and parts[0].strip() in _LEGAL_KIND_RELATIONS:
+                k_part, r_part = parts[0].strip(), parts[1].strip()
+                if r_part in _LEGAL_KIND_RELATIONS[k_part]:
+                    sc["kind"] = k_part
+                    if sc.get("relation") not in _LEGAL_KIND_RELATIONS[k_part]:
+                        sc["relation"] = r_part
+                    repaired = True
+
+        kind = sc.get("kind")
+        beats_len = len(sc["beats"]) if isinstance(sc.get("beats"), list) else 0
+        if kind in _LEGAL_KIND_RELATIONS:
+            legal_rels = _LEGAL_KIND_RELATIONS[kind]
+            if sc.get("relation") not in legal_rels:
+                if kind == "contrast":
+                    sc["relation"] = "pair"
+                    repaired = True
+                elif kind == "metric":
+                    sc["relation"] = "focus" if beats_len == 1 else "pair"
+                    repaired = True
+                elif kind == "process":
+                    sc["relation"] = "parts"
+                    repaired = True
+
+        if "emphasis" in sc:
+            emp = sc["emphasis"]
+            if isinstance(emp, str) and emp.isdigit():
+                sc["emphasis"] = int(emp)
+                repaired = True
+            if isinstance(sc["emphasis"], int) and beats_len > 0:
+                if sc["emphasis"] < 0 or sc["emphasis"] >= beats_len:
+                    sc["emphasis"] = beats_len - 1
+                    repaired = True
+                elif kind == "metric" and sc.get("relation") == "focus" and sc["emphasis"] != beats_len - 1:
+                    sc["emphasis"] = beats_len - 1
+                    repaired = True
+
+        if "reason" in sc and isinstance(sc["reason"], str):
+            r_clean = " ".join(sc["reason"].split())
+            if len(r_clean) > 240:
+                sc["reason"] = r_clean[:240].rstrip()
+                repaired = True
+            elif not r_clean:
+                sc["reason"] = "Grounded visual explanation."
+                repaired = True
+        elif "reason" not in sc:
+            sc["reason"] = "Grounded visual explanation."
+            repaired = True
+
+        clean_scenes.append(sc)
+    out["scenes"] = clean_scenes
+    return out, repaired
+
+
+def _snap_verbatim_quote(label: str, original: str, cue_len: int, start: int = 0) -> str | None:
+    """Find a contiguous verbatim substring of ``original`` matching ``label`` after
+    stripping whitespace and punctuation. Never fabricates text."""
+    target = re.sub(r"[^\w%$€£¥]+", "", _norm(label))
+    if not target:
+        return None
+    norm_chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(original):
+        for c_folded in ch.casefold():
+            if re.match(r"[\w%$€£¥]", c_folded):
+                norm_chars.append(c_folded)
+                orig_indices.append(idx)
+    haystack = "".join(norm_chars)
+    pos = 0
+    while True:
+        found = haystack.find(target, pos)
+        if found < 0:
+            return None
+        o_start = orig_indices[found]
+        o_end = orig_indices[found + len(target) - 1] + 1
+        if o_start >= start and o_start < cue_len:
+            candidate = original[o_start:o_end].strip()
+            if candidate and len(candidate) <= 32:
+                return candidate
+        pos = found + 1
+
+
+def _try_expand_numeric_qualifiers(
+    label: str,
+    original: str,
+    text: str,
+    cue_text: str,
+    start: int,
+) -> str | None:
+    """If a numeric quote drops an immediately adjacent verbatim qualifier or unit inside
+    the same span, expand to the exact verbatim substring when still within compact limits."""
+    # Allow a trailing unit symbol like '%' right after the bare number so we can expand it verbatim.
+    hit = re.search(
+        r"(?<![a-z0-9.,$£€])" + re.escape(label) + r"(?![a-z0-9]|[.,]\d)",
+        text[start:],
+    )
+    if hit is None or len(text) != len(original):
+        return None
+    new_start, new_end = start + hit.start(), start + hit.end()
+    orig_start, orig_end = new_start, new_end
+    before_local = text[:new_start].rstrip()
+    prefix_match = _LIMIT_PREFIX_RE.search(before_local)
+    if prefix_match and prefix_match.start() < len(_norm(cue_text)):
+        # Never invert a negated limit (e.g. "不超过30%" -> "超过30%" or "not over 30%" -> "over 30%").
+        if re.search(r"(?:[不没非无]|\b(?:not|never|no))\s*$", before_local[: prefix_match.start()], re.IGNORECASE):
+            return None
+        new_start = prefix_match.start()
+    after_local = text[new_end:]
+    ws_len = len(after_local) - len(after_local.lstrip())
+    unit_match = _UNIT_SUFFIX_RE.match(after_local.lstrip())
+    if unit_match:
+        new_end = new_end + ws_len + unit_match.end()
+    if new_start == orig_start and new_end == orig_end:
+        return None
+    expanded = original[new_start:new_end].strip()
+    if not expanded or len(expanded) > 32:
+        return None
+    words = re.findall(r"[a-z0-9]+(?:['’.-][a-z0-9]+)*|[^\W\d_a-z]+", _norm(expanded))
+    if len(words) > 4 or len(re.findall(r"[一-鿿]", expanded)) > 8:
+        return None
+    return expanded
+
+
 @dataclass(frozen=True)
 class Result:
     status: str
     direction: Direction | None = None
     cuts: tuple[Cut, ...] = ()
     detail_reason: str | None = None
+    repaired: bool = False
 
 
 PROMPT = """Direct a short visual explanation. The entire transcript is evidence,
@@ -182,6 +408,46 @@ class WindowBudget(Record):
     min_gap_frames: int = Field(default=0, ge=0)
 
 
+def _classify_no_window(
+    c: Context,
+    budget: WindowBudget | None = None,
+    context_only: frozenset[str] = frozenset(),
+) -> str:
+    """Return a zero-PII machine sub-reason explaining why ``_windows`` returned empty."""
+    budget = budget or WindowBudget()
+    rate = Fraction(c.fps_num, c.fps_den)
+    minimum, target = math.ceil(3 * rate), math.floor(5 * rate)
+    minimum = max(minimum, budget.min_cutaway_frames)
+    target = min(target, budget.max_cutaway_frames or target)
+    if target < minimum or not budget.max_cutaways:
+        return "other"
+
+    if not any(s.protection_known for s in c.shots):
+        return "shot_states_missing"
+
+    speaking = [s for s in c.shots if not s.manual and s.protection_known and s.narrative_role == "speaking" and s.primary_subject in ("face", "body")]
+    if not speaking:
+        return "no_speaking_shot"
+
+    rep = [s for s in speaking if replaceable(s)]
+    if not rep:
+        return "protected_region_blocked"
+
+    has_long_enough = False
+    for shot in rep:
+        lead = 5 if shot.people_count in ("duo", "group") else 3
+        lo = max(shot.start, math.ceil(lead * rate), budget.min_live_lead_frames)
+        if shot.start < 3 * rate:
+            lo = max(lo, shot.start + math.ceil(rate))
+        hi = min(shot.end, c.frames - max(math.ceil(rate), budget.min_live_tail_frames))
+        if hi - lo >= minimum:
+            has_long_enough = True
+            break
+    if not has_long_enough:
+        return "all_shots_too_short"
+    return "no_cues_in_window"
+
+
 def _windows(
     c: Context,
     budget: WindowBudget | None = None,
@@ -228,29 +494,73 @@ def _norm(text):
     return " ".join(text.casefold().split())
 
 
+_LAST_FAILURE_TLS = threading.local()
+
+
+def last_failure_context() -> dict[str, str]:
+    """Return the most recent validation failure context (e.g. offending label) for Tier 2 repair."""
+    ctx = getattr(_LAST_FAILURE_TLS, "context", None)
+    return dict(ctx) if isinstance(ctx, dict) else {}
+
+
+def _record_failure(code: str, label: str = "") -> None:
+    _LAST_FAILURE_TLS.context = {"code": str(code), "label": str(label or "")}
+
+
 # Exact quotes can still be list markers. Normalize only for this check;
 # evidence matching and rendering always use the original text.
 _MARKER = re.compile(
-    r"(?:(?:step|part|point|item|stage|chapter|no|第|步骤|要点|阶段)\s*)?"
+    r"(?:(?:step|part|point|item|stage|chapter|no|第|步骤|要点|阶段)\s*"
     r"(?:[abc]|i{1,3}|iv|v|\d+(?:st|nd|rd|th)?|[一二三四五六七八九十]+|"
-    r"one|two|three|first|second|third)\s*(?:步|点|项|阶段)?"
+    r"one|two|three|first|second|third)\s*(?:步|点|项|阶段)?)"
+    r"|(?:(?:[abc]|i{1,3}|iv|v|\d+(?:st|nd|rd|th)?|[一二三四五六七八九十]+|"
+    r"one|two|three|first|second|third)\s*(?:步|点|项|阶段)?)"
 )
 _FRAGMENT = re.compile(
     r"(?:^(?:it|this|that|they|these|those|step|point|步骤|要点|这个|那个)"
     r"|\b(?:the|of|to|and|or|because|with|without|requires?|lacks?|lacking)"
     r"|取决于|依赖于|包括|缺乏|以及|因为)$"
 )
+_TRAILING_CONNECTOR_RE = re.compile(
+    r"(?:\s+\b(?:the|of|to|and|or|because|with|without)\b|(?:以及|因为))\s*$",
+    re.IGNORECASE,
+)
+_YEAR_OR_METRIC_RE = re.compile(
+    r"^(?:(?:19|20|21)\d{2}|\d{1,3}(?:,\d{3})+|\d+\.\d+|\d+[:/]\d+)$"
+)
+
+
+def _is_standalone_text(label: str) -> bool:
+    raw = unicodedata.normalize("NFKC", label).strip()
+    if _YEAR_OR_METRIC_RE.fullmatch(raw):
+        return True
+    text = re.sub(r"[^\w%$€£¥]+", " ", raw).strip()
+    return bool(
+        any(c.isalpha() or c in "%$€£¥" for c in text)
+        and not _MARKER.fullmatch(text)
+        and not _FRAGMENT.search(text)
+    )
 
 
 def _standalone(label):
-    text = unicodedata.normalize("NFKC", label)
-    text = re.sub(r"[^\w%$€£¥]+", " ", text).strip()
-    require(
-        any(c.isalpha() or c in "%$€£¥" for c in text)
-        and not _MARKER.fullmatch(text)
-        and not _FRAGMENT.search(text),
-        "incomplete_label",
-    )
+    if not _is_standalone_text(label):
+        _record_failure("incomplete_label", label)
+        require(False, "incomplete_label")
+
+
+def _try_trim_trailing_connector(label: str, text: str, start: int) -> str | None:
+    """Tier 1 deterministic trim for a dangling trailing connector when the remaining prefix is a valid verbatim quote."""
+    if _is_standalone_text(_norm(label)):
+        return None
+    trimmed = _TRAILING_CONNECTOR_RE.sub("", label).strip(" ,，、;；:：-")
+    if not trimmed or trimmed == label:
+        return None
+    norm_trimmed = _norm(trimmed)
+    if not _is_standalone_text(norm_trimmed):
+        return None
+    if _find_quote(norm_trimmed, text, start) is None:
+        return None
+    return trimmed
 
 
 def _compact(beat, cue_text, *, has_metric_subject=False):
@@ -379,10 +689,10 @@ def _check_quote(label, text, previous, cue_text, *, following="", start=0):
             not re.match(r"at (?:most|least)\b", after_text.lstrip(",，—–- ")),
             "missing_limit",
         )
-        # A bare integer is exceptional. Unknown suffixes may be units in
-        # any language, including the next cue. Require an explicit boundary
-        # rather than attempting to enumerate every possible measurement.
-        if re.fullmatch(r"[1-9]\d*", label):
+        # A bare number (integer, decimal, or comma-grouped) is exceptional.
+        # Unknown suffixes may be units in any language, including the next cue.
+        # Require an explicit boundary rather than enumerating every measurement.
+        if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)", label):
             require(
                 not after_text
                 or re.match(
@@ -431,7 +741,18 @@ def _split_prefix(previous, current, shot, context_only):
     return match[0] if match else ""
 
 
-def _compile(scene, windows, cues, previous, following, context_only, shots):
+def _compile(
+    scene,
+    windows,
+    cues,
+    previous,
+    following,
+    context_only,
+    shots,
+    *,
+    repair: bool = False,
+    repair_flag: list[bool] | None = None,
+):
     w = windows[scene.window]
     count = len(scene.beats)
     legal = {
@@ -456,6 +777,14 @@ def _compile(scene, windows, cues, previous, following, context_only, shots):
     beats = []
     cue_order = {key: index for index, key in enumerate(cues)}
     last_offset = -1
+    compiled_repaired = False
+
+    def _mark_repaired() -> None:
+        nonlocal compiled_repaired
+        compiled_repaired = True
+        if repair_flag is not None:
+            repair_flag[0] = True
+
     for i, b in enumerate(scene.beats):
         q = cues[b.cue]
         if i:
@@ -469,10 +798,67 @@ def _compile(scene, windows, cues, previous, following, context_only, shots):
             span = (b.cue,)
         original = " ".join(" ".join(cues[q].text.split()) for q in span)
         text = _norm(original)
+        orig_cue_length = len(" ".join(q.text.split()))
         cue_length = len(_norm(q.text))
         label = _norm(b.label)
         prev = previous.get(b.cue)
         before = prev.text if prev else ""
+        # Tier 1 deterministic quote/cue grounding repair (100% verbatim from cue, zero hallucination).
+        first_hit = _find_quote(label, text, start) if repair else None
+        if repair and (first_hit is None or first_hit.start() >= cue_length):
+            snapped = _snap_verbatim_quote(b.label, original, orig_cue_length, start=start)
+            if snapped:
+                b = Beat(cue=b.cue, label=snapped)
+                label = _norm(b.label)
+                _mark_repaired()
+            elif b.cue in w.cues:
+                min_order = cue_order[beats[-1].cue] if i else 0
+                for alt_id in w.cues:
+                    if cue_order[alt_id] < min_order:
+                        continue
+                    alt_pos = w.cues.index(alt_id)
+                    alt_span = w.cues[alt_pos : alt_pos + 2]
+                    alt_orig = " ".join(" ".join(cues[x].text.split()) for x in alt_span)
+                    alt_text = _norm(alt_orig)
+                    alt_orig_cue_len = len(" ".join(cues[alt_id].text.split()))
+                    alt_cue_len = len(_norm(cues[alt_id].text))
+                    alt_start = last_offset + 1 if i and alt_id == beats[-1].cue else 0
+                    alt_hit = _find_quote(label, alt_text, alt_start)
+                    alt_snapped = (
+                        None
+                        if (alt_hit and alt_hit.start() < alt_cue_len)
+                        else _snap_verbatim_quote(b.label, alt_orig, alt_orig_cue_len, start=alt_start)
+                    )
+                    if (alt_hit and alt_hit.start() < alt_cue_len) or alt_snapped:
+                        b = Beat(cue=alt_id, label=alt_snapped or b.label)
+                        q = cues[alt_id]
+                        span = alt_span
+                        original = alt_orig
+                        text = alt_text
+                        orig_cue_length = alt_orig_cue_len
+                        cue_length = alt_cue_len
+                        start = alt_start
+                        label = _norm(b.label)
+                        prev = previous.get(b.cue)
+                        before = prev.text if prev else ""
+                        _mark_repaired()
+                        break
+        # Tier 1 verbatim trim for dangling trailing connectors (e.g. "scale to" -> "scale").
+        if repair:
+            trimmed_label = _try_trim_trailing_connector(b.label, text, start)
+            if trimmed_label:
+                b = Beat(cue=b.cue, label=trimmed_label)
+                label = _norm(b.label)
+                _mark_repaired()
+        # Tier 1 verbatim expansion for adjacent numeric qualifiers/units inside the same span.
+        if repair and _has_number(label):
+            expanded = _try_expand_numeric_qualifiers(label, original, text, q.text, start)
+            if expanded:
+                b = Beat(cue=b.cue, label=expanded)
+                label = _norm(b.label)
+                _mark_repaired()
+        if repair and scene.kind == "metric" and (scene.relation == "pair" or i == count - 1):
+            require(_metric_quantity(b.label), "missing_metric")
         # Preserve the exact spoken polarity. Numbers still require all
         # qualifiers to be present in the director's own quote.
         if scene.kind != "metric" and (hit := _find_quote(label, text, start)):
@@ -530,7 +916,7 @@ def _compile(scene, windows, cues, previous, following, context_only, shots):
         gap = 0.24 if recalled and q.start <= w.start else 0.12
         onsets.append(max(onset, onsets[-1] + gap if i else 0))
     require(onsets[0] <= 0.33 and onsets[-1] <= 0.72, "insufficient_read_time")
-    return Cut(scene.model_copy(update={"beats": beats}), w, tuple(onsets))
+    return Cut(scene.model_copy(update={"beats": beats}), w, tuple(onsets)), compiled_repaired
 
 
 def _plan(c, kit, asset, cuts):
@@ -595,8 +981,10 @@ def direct(
     enabled=False,
     budget: WindowBudget | None = None,
     context_only: frozenset[str] = frozenset(),
+    repair: bool = False,
 ) -> Result:
     """One optional request. Preflight all host inputs before sharing any cues."""
+    _LAST_FAILURE_TLS.context = {}
     if enabled is not True:
         return Result("disabled")
     try:
@@ -633,7 +1021,7 @@ def direct(
         require(all(a.start <= b.start for a, b in zip(c.cues, c.cues[1:])), "unsorted")
         windows = _windows(c, budget, context_only)
         if not windows:
-            return Result("no_window")
+            return Result("no_window", detail_reason=_classify_no_window(c, budget, context_only))
     except (ValueError, StopIteration, TypeError):
         return Result("invalid_input")
     cue_starts = {q.id: q.start for q in c.cues}
@@ -672,8 +1060,11 @@ def direct(
         raw = director(PROMPT, data)
     except Exception:  # noqa: BLE001 - optional provider boundary
         return Result("director_unavailable")
+    tier1_repaired = False
+    compile_flag = [False]
     try:
-        decisions = Decision.model_validate(raw)
+        sanitized_raw, tier1_repaired = _sanitize_decision_payload(raw) if repair else (raw, False)
+        decisions = Decision.model_validate(sanitized_raw)
         cues = {q.id: q for q in c.cues}
         previous = {q.id: prev for prev, q in zip(c.cues, c.cues[1:])}
         shots = {s.id: s for s in c.shots}
@@ -682,21 +1073,31 @@ def direct(
         dropped = None
         for scene in decisions.scenes:
             try:
-                cuts.append(
-                    _compile(
-                        scene, windows, cues, previous, following, context_only, shots
-                    )
+                cut, scene_repaired = _compile(
+                    scene,
+                    windows,
+                    cues,
+                    previous,
+                    following,
+                    context_only,
+                    shots,
+                    repair=repair,
+                    repair_flag=compile_flag,
                 )
-            except ValueError as exc:
-                # Never salvage part of a comparison, sequence or linked pair.
-                if (
-                    decisions.opening
-                    or len(decisions.scenes) != 2
-                    or str(exc)
-                    not in {"incomplete_label", "missing_negation", "missing_metric"}
+                cuts.append(cut)
+                if scene_repaired:
+                    tier1_repaired = True
+            except (ValueError, KeyError) as exc:
+                # Never salvage part of a comparison, sequence or linked pair within one scene;
+                # when repair=True on a 2-scene response without an opening, keep the surviving valid scene.
+                if decisions.opening or len(decisions.scenes) != 2 or (
+                    not repair
+                    and str(exc) not in {"incomplete_label", "missing_negation", "missing_metric"}
                 ):
                     raise
-                dropped = str(exc)
+                dropped = str(exc) or type(exc).__name__
+                if repair:
+                    tier1_repaired = True
         if not cuts:
             require(not decisions.opening, "orphan_opening")
             if dropped:
@@ -785,7 +1186,11 @@ def direct(
             )
         direction = prepare_beta(**options, plan=_plan(c, k, asset, cuts))
         return Result(
-            "planned", direction, tuple(cuts), f"dropped_{dropped}" if dropped else None
+            "planned",
+            direction,
+            tuple(cuts),
+            f"dropped_{dropped}" if dropped else None,
+            repaired=tier1_repaired,
         )
     except (ValueError, KeyError, TypeError) as exc:
         if isinstance(exc, ValidationError):
@@ -800,4 +1205,4 @@ def direct(
                 if raw_msg
                 else type(exc).__name__
             )
-        return Result("invalid_design", detail_reason=detail)
+        return Result("invalid_design", detail_reason=detail, repaired=tier1_repaired or compile_flag[0])

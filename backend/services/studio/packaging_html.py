@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,6 +141,10 @@ def extract_exact_frames(fill: dict | None, frame_count: int, fps: int) -> froze
             if isinstance(seg, dict):
                 _add_sec(seg.get('t0'))
                 _add_sec(seg.get('t1'))
+    for screen in fill.get('screens') or []:
+        if isinstance(screen, dict):
+            _add_sec(screen.get('t0'))
+            _add_sec(screen.get('t1'))
     for word in fill.get('words') or []:
         if isinstance(word, dict):
             _add_frame(word.get('start_frame'))
@@ -957,14 +962,8 @@ def _is_windows() -> bool:
     return sys.platform == 'win32'
 
 
-def _run_capture_coro(coro):
-    """Run Playwright capture coroutine on a subprocess-capable event loop.
-
-    On Windows, ``asyncio.run()`` inherits whatever policy is active; under
-    ``WindowsSelectorEventLoopPolicy`` Playwright's subprocess spawn raises
-    ``NotImplementedError`` (PYTHON-FASTAPI-AQ). Explicitly use
-    ``ProactorEventLoop`` via ``asyncio.Runner`` on Windows.
-    """
+def _run_capture_coro_fresh_loop(coro):
+    """Execute ``coro`` on a fresh subprocess-capable event loop in the current thread."""
     if _is_windows():
         proactor = getattr(asyncio, 'ProactorEventLoop', None)
         if proactor is not None:
@@ -977,6 +976,48 @@ def _run_capture_coro(coro):
             finally:
                 loop.close()
     return asyncio.run(coro)
+
+
+def _run_capture_coro(coro):
+    """Run Playwright capture coroutine on an isolated, subprocess-capable event loop.
+
+    On Windows, ``asyncio.run()`` inherits whatever policy is active; under
+    ``WindowsSelectorEventLoopPolicy`` Playwright's subprocess spawn raises
+    ``NotImplementedError`` (PYTHON-FASTAPI-AQ). Explicitly use
+    ``ProactorEventLoop`` via ``asyncio.Runner`` on Windows.
+
+    When invoked from a thread that already has a running asyncio event loop
+    (for example inside an async handler, background coroutine, or nested
+    Playwright/greenlet context), calling ``asyncio.run()`` directly raises
+    ``RuntimeError: asyncio.run() cannot be called from a running event loop``.
+    In that case, dispatch ``coro`` onto a fresh daemon thread with its own
+    clean event loop and propagate any result or exception synchronously.
+    """
+    has_running_loop = False
+    try:
+        asyncio.get_running_loop()
+        has_running_loop = True
+    except RuntimeError:
+        has_running_loop = False
+
+    if not has_running_loop:
+        return _run_capture_coro_fresh_loop(coro)
+
+    outcome: dict[str, object] = {}
+    ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            outcome['result'] = ctx.run(_run_capture_coro_fresh_loop, coro)
+        except BaseException as exc:  # noqa: BLE001 - propagate exact failure to caller
+            outcome['error'] = exc
+
+    worker = threading.Thread(target=_worker, name='ac-overlay-capture', daemon=True)
+    worker.start()
+    worker.join()
+    if 'error' in outcome:
+        raise outcome['error']  # type: ignore[misc]
+    return outcome.get('result')
 
 
 async def _bounded_capture(template: str, fill: dict, frames: int, fps: int, capture, *, entry: str = 'index.html'):
@@ -1144,12 +1185,12 @@ async def _playwright_measure_occupancy(
             for win_start, win_end in sorted((int(a), int(b)) for a, b in windows if int(b) > int(a)):
                 # Build contiguous half-open sub-spans splitting at cue boundaries inside [win_start, win_end).
                 cuts = {win_start, win_end}
-                for moment in effective_fill.get('moments') or []:
-                    if not isinstance(moment, dict):
+                for item in [*(effective_fill.get('moments') or []), *(effective_fill.get('screens') or [])]:
+                    if not isinstance(item, dict):
                         continue
                     for key in ('t0', 't1'):
                         try:
-                            f_idx = int(round(float(moment[key]) * fps))
+                            f_idx = int(round(float(item[key]) * fps))
                         except (KeyError, TypeError, ValueError):
                             continue
                         if win_start < f_idx < win_end:
@@ -1196,7 +1237,7 @@ def measure_template_occupancy(
     fill: dict,
     windows: list[tuple[int, int]],
     *,
-    fps: int = 30,
+    fps: int | float = 30,
     caption_safe_rect: dict | None = None,
     entry: str = 'index.html',
 ) -> list[dict]:
@@ -1213,6 +1254,190 @@ def measure_template_occupancy(
             entry=entry,
         )
     )
+
+
+async def _playwright_capture_caption_windows(
+    template: str,
+    fill: dict,
+    windows: list[tuple[int, int]],
+    *,
+    fps_num: int = 30,
+    fps_den: int = 1,
+    caption_safe_rect: dict | None = None,
+    out_dir: Path,
+    entry: str = 'index.html',
+) -> dict[tuple[int, int], list[dict]]:
+    """Capture transparent `caption_only` frames ONLY for the specified half-open cutaway windows.
+
+    Launches a single Chromium instance and evaluates only the cutaway frame spans
+    (~90-150 frames each) instead of the full clip (1,800+ frames), deduplicating
+    consecutive frames with identical render digests.
+    """
+    from backend.core.optional_deps import safe_import_optional
+
+    async_playwright = safe_import_optional('playwright.async_api', attr='async_playwright', reason='html_packaging_render')
+    if async_playwright is None:
+        raise OverlayEncodeError('playwright_unavailable')
+
+    from backend.services.packaging_runtime import launch_kwargs
+    from backend.services.studio.caption_appearance import build_html_caption_css
+    from backend.services.studio.chromium_sandbox import install_async_sandbox
+    from backend.services.studio.templates.registry import ASSET_ROOT, get, resolve_dir
+    from backend.services.studio.templates.user_vars import resolved_vars
+
+    spec = get(template)
+    canvas = fill.get('canvas') if isinstance(fill, dict) else None
+    if (
+        isinstance(canvas, dict)
+        and isinstance(canvas.get('width'), int)
+        and isinstance(canvas.get('height'), int)
+        and canvas['width'] > 0
+        and canvas['height'] > 0
+    ):
+        width, height = int(canvas['width']), int(canvas['height'])
+    else:
+        width, height = spec.canvas.overlay_px
+
+    effective_fill = dict(fill)
+    if spec.variables and 'vars' not in effective_fill:
+        effective_fill['vars'] = resolved_vars(spec)
+    effective_fill['automotion'] = {
+        'mode': 'caption_only',
+        'caption_safe_rect': caption_safe_rect,
+    }
+
+    template_dir = resolve_dir(template).resolve()
+    page_url = (template_dir / entry).as_uri()
+    shared_dir = (ASSET_ROOT / '_shared').resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sandbox_roots = [template_dir, shared_dir, out_dir.resolve()]
+
+    async def _fallback_shared(route):
+        url = str(getattr(route.request, 'url', '') or '')
+        if not url.lower().startswith('file://'):
+            await route.fallback()
+            return
+        name = url.rsplit('/_shared/', 1)[-1].split('?', 1)[0].split('#', 1)[0]
+        cand = (shared_dir / name).resolve()
+        if '/' not in name and '\\' not in name and cand.parent == shared_dir and cand.is_file():
+            ctype = 'text/css' if name.endswith('.css') else 'application/javascript'
+            await route.fulfill(body=cand.read_bytes(), content_type=ctype)
+        else:
+            await route.fallback()
+
+    fps_frac = Fraction(max(1, int(fps_num)), max(1, int(fps_den)))
+    results: dict[tuple[int, int], list[dict]] = {}
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(**launch_kwargs())
+        try:
+            page = await browser.new_page(viewport={'width': width, 'height': height}, device_scale_factor=1)
+            await install_async_sandbox(page, sandbox_roots)
+            await page.route('**/_shared/*', _fallback_shared)
+            await page.goto(page_url)
+            await page.evaluate('(payload) => window.setData(payload)', effective_fill)
+            appearance_css = build_html_caption_css(effective_fill.get('caption_appearance'))
+            if appearance_css:
+                await page.add_style_tag(content=appearance_css)
+            await page.evaluate('(t) => window.renderFrame(t)', 0)
+            await page.evaluate('''async () => {
+              if (!document.fonts) return;
+              const specs = [
+                ['36px Anton', 'AG'],
+                ['700 48px "Noto Sans CJK SC"', '中'],
+                ['700 64px "Noto Sans CJK SC"', '中'],
+                ['600 42px "Noto Sans CJK SC"', '中'],
+                ['500 40px "Noto Sans CJK SC"', '中'],
+                ['500 52px "Noto Sans CJK SC"', '中'],
+                ['900 96px "Noto Serif SC"', '中'],
+                ['italic 44px "Instrument Serif"', 'Ag'],
+                ['italic 36px "Instrument Serif"', 'Ag'],
+                ['500 22px "Inter Tight"', 'AG'],
+              ];
+              await Promise.all(specs.map(([spec, text]) => document.fonts.load(spec, text)));
+              await document.fonts.ready;
+            }''')
+
+            for win_start, win_end in sorted((int(a), int(b)) for a, b in windows if int(b) > int(a)):
+                win_dir = out_dir / f'win_{win_start}_{win_end}'
+                win_dir.mkdir(parents=True, exist_ok=True)
+                frames: list[dict] = []
+                last_digest = None
+                for local_idx, global_idx in enumerate(range(win_start, win_end)):
+                    t_sec = float(Fraction(global_idx, 1) / fps_frac)
+                    digest = await page.evaluate('(t) => window.renderFrame(t)', t_sec)
+                    if not isinstance(digest, str) or not digest:
+                        raise OverlayEncodeError('capture')
+                    if frames and digest == last_digest:
+                        frames[-1]['count'] += 1
+                        continue
+                    target = win_dir / f'{local_idx:05d}.png'
+                    await page.screenshot(path=str(target), omit_background=True, type='png')
+                    frames.append({'index': local_idx, 'hash': digest, 'count': 1, 'png': target})
+                    last_digest = digest
+                results[(win_start, win_end)] = frames
+        finally:
+            try:
+                await page.unroute_all(behavior='ignoreErrors')
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return results
+
+
+def prepare_caption_window_overlays(
+    template: str,
+    fill: dict,
+    windows: list[tuple[int, int]],
+    *,
+    fps_num: int = 30,
+    fps_den: int = 1,
+    caption_safe_rect: dict | None = None,
+    folder: Path,
+    entry: str = 'index.html',
+    timeout: float = 90.0,
+) -> dict[tuple[int, int], Path]:
+    """Capture and encode short RGBA FFV1 caption overlays ONLY for cutaway windows."""
+    valid_windows = sorted((int(a), int(b)) for a, b in windows if int(b) > int(a))
+    if not valid_windows:
+        return {}
+    folder.mkdir(parents=True, exist_ok=True)
+    png_root = folder / 'pngs'
+    started = time.monotonic()
+    capture_budget = max(0.01, float(timeout))
+    try:
+        captured = _run_capture_coro(
+            asyncio.wait_for(
+                _playwright_capture_caption_windows(
+                    template,
+                    fill,
+                    valid_windows,
+                    fps_num=fps_num,
+                    fps_den=fps_den,
+                    caption_safe_rect=caption_safe_rect,
+                    out_dir=png_root,
+                    entry=entry,
+                ),
+                timeout=capture_budget,
+            )
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        raise OverlayEncodeError('timeout') from None
+    fps_frac = Fraction(max(1, int(fps_num)), max(1, int(fps_den)))
+    overlays: dict[tuple[int, int], Path] = {}
+    for win, frames in captured.items():
+        if not frames:
+            continue
+        rem = max(5.0, float(timeout) - (time.monotonic() - started))
+        win_dir = png_root / f'win_{win[0]}_{win[1]}'
+        holds = _write_holds(frames, win_dir)
+        dest = folder / f'caption_win_{win[0]}_{win[1]}.mkv'
+        encode_ffv1(holds, dest, fps=fps_frac, timeout=rem)
+        overlays[win] = dest
+    return overlays
 
 
 def prepare_overlay(project_id: str, template: str, packaging, duration: float, *, features: dict | None, safe_area: str = 'xiaohongshu', capture=None, clock=None, scenes=None, word_timing=None, creator_pack_overrides: dict | None = None, entry: str = 'index.html', strip_caption_punctuation=False, subtitle_mode: str | None = None, caption_appearance=None, canvas_size: tuple[int, int] | None = None, automotion_intervals: list[dict] | tuple[dict, ...] | None = None, budget_override: float | None = None) -> OverlayJob:
@@ -1236,6 +1461,12 @@ def prepare_overlay(project_id: str, template: str, packaging, duration: float, 
 
     reason = blocking_reason(features, runtime_ready=True if capture else None)
     if reason:
+        if reason == 'missing_runtime' and is_html:
+            try:
+                from backend.services.packaging_runtime import maybe_warmup_background
+                maybe_warmup_background()
+            except Exception:  # noqa: BLE001 - best-effort warmup must never block render
+                pass
         return finish(_downgrade(reason, requested=requested))
     if not is_html:
         return finish(_downgrade('flag_off', requested=requested))
@@ -1323,6 +1554,12 @@ def prepare_overlay(project_id: str, template: str, packaging, duration: float, 
         if error.reason == 'timeout' or remaining() <= 0:
             return finish(_downgrade('over_budget', requested=template, error_detail=_sanitize_overlay_error(error)))
         detail = report_overlay_failure(error)
+        if error.reason == 'runtime':
+            try:
+                from backend.services.packaging_runtime import maybe_warmup_background
+                maybe_warmup_background()
+            except Exception:  # noqa: BLE001
+                pass
         return finish(_downgrade('missing_runtime' if error.reason == 'runtime' else 'none', failure=error.reason, requested=template, error_detail=detail))
     except Exception as error:  # noqa: BLE001 - a capture failure must not fail the export
         # Playwright's TimeoutError inherits from playwright.Error, not builtin TimeoutError.
