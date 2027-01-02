@@ -217,8 +217,15 @@ def _template_supports_caption_only(template_id: str) -> bool:
     return False
 
 
-def _resolve_variant_template_id(variant: dict[str, Any], orig_job: dict[str, Any] | None, aspect: str) -> str:
+def _resolve_variant_template_id(
+    variant: dict[str, Any],
+    orig_job: dict[str, Any] | None,
+    aspect: str,
+    *,
+    for_mode2: bool = False,
+) -> str:
     from backend.services.studio.automotion import ink_render
+    from backend.services.studio.templates import registry as template_registry
 
     builtin_fallback = "editorial_landscape" if aspect == "landscape" else "editorial"
     candidate = str(variant.get("html_template") or "").strip()
@@ -229,6 +236,10 @@ def _resolve_variant_template_id(variant: dict[str, Any], orig_job: dict[str, An
             candidate = t
     if not candidate or candidate in ("classic", "none"):
         return builtin_fallback
+    if for_mode2:
+        compatible, _ = automotion_template_compatibility(candidate)
+        if compatible and template_registry.is_html_template(candidate):
+            return candidate
     expected_aspect = "landscape" if candidate == "editorial_landscape" else "portrait"
     if (
         candidate not in ink_render.THEMES
@@ -394,7 +405,7 @@ def request_automotion_beta(
                 code="validation",
             )
         resolved_aspect = aspect
-        resolved_template = _resolve_variant_template_id(variant, orig_job, aspect)
+        resolved_template = _resolve_variant_template_id(variant, orig_job, aspect, for_mode2=True)
 
         existing = variant.get("automotion_beta")
         if isinstance(existing, dict) and existing.get("status") == "running":
@@ -861,6 +872,9 @@ def _settle_automotion_beta(
             raw_splice_mode = final_export_receipt.get("splice_mode")
             if raw_splice_mode in ("smart_concat", "single_pass_fallback", "legacy_layered"):
                 fin_props["splice_mode"] = raw_splice_mode
+            raw_render_mode = final_export_receipt.get("render_mode")
+            if raw_render_mode in ("overlay_transparent", "cutaway_fullscreen"):
+                fin_props["render_mode"] = raw_render_mode
         settled_event = fin_props
 
     _j.store.change(project_id, mutate)
@@ -1472,8 +1486,7 @@ def _run_automotion_beta_job(
         else:
             aspect = "landscape" if int(orig_res.get("width") or 0) > int(orig_res.get("height") or 0) else "portrait"
         width, height = (1920, 1080) if aspect == "landscape" else (1080, 1920)
-        template_id = _resolve_variant_template_id(variant, orig_job, aspect)
-        template_digest = _compute_template_digest(template_id)
+        raw_template_candidate = _raw_variant_template_id(variant, orig_job)
 
         from backend.services.studio.automotion.smart_splice import (
             SpliceCutaway,
@@ -1503,6 +1516,33 @@ def _run_automotion_beta_job(
             and orig_stream_raw.height == height
             else None
         )
+
+        # In Mode 2 (transparent in-frame overlay on `orig_mp4`), we NEVER re-render the
+        # original template's captions, so V3 templates (e.g. roundtable_air_16x9,
+        # polar_press_9x16) natively keep their own layout, occupancy measurement, and
+        # extracted palette/fonts instead of being forced back to built-in editorial.
+        from backend.services.studio.automotion import ink_render as _ink_render
+        from backend.services.studio.templates import registry as _tpl_registry
+
+        builtin_plan_tpl = "editorial_landscape" if aspect == "landscape" else "editorial"
+        if (
+            orig_stream is not None
+            and orig_mp4 is not None
+            and raw_template_candidate
+            and raw_template_candidate not in ("classic", "none")
+            and _tpl_registry.is_html_template(raw_template_candidate)
+        ):
+            template_id = raw_template_candidate
+            expected_theme_aspect = "landscape" if template_id == "editorial_landscape" else "portrait"
+            plan_template_id = (
+                template_id
+                if (template_id in _ink_render.THEMES and expected_theme_aspect == aspect)
+                else builtin_plan_tpl
+            )
+        else:
+            template_id = _resolve_variant_template_id(variant, orig_job, aspect)
+            plan_template_id = template_id
+        template_digest = _compute_template_digest(template_id)
 
         total_duration = sum(max(0.0, float(s.end) - float(s.start)) for s in draft.scenes)
         want_outro = _should_apply_brand_outro(data, orig_job, orig_res)
@@ -1562,12 +1602,12 @@ def _run_automotion_beta_job(
                 "caption_owner": "html_template",
                 "caption_enabled": bool(draft.subtitles),
                 "motion_allowed": True,
-                "locked_template": template_id,
+                "locked_template": plan_template_id,
                 "timing": "cue",
             },
             "scenes": enriched_scenes,
             "source_cues": source_cues,
-            "template_id": template_id,
+            "template_id": plan_template_id,
             "template_digest": template_digest,
             "caption_safe_rect": caption_safe_rect,
             "language": draft.language or "zh",
@@ -1589,6 +1629,8 @@ def _run_automotion_beta_job(
         )
         stage_timings_ms["prepare_ms"] = max(0, int((time.monotonic() - prepare_started) * 1000))
         prepare_receipt = plan.receipt.to_dict()
+        if template_id and template_id != plan_template_id:
+            prepare_receipt["template_id"] = template_id
         if plan.receipt.status != "enhanced":
             _finish(plan.receipt.status, plan.receipt.reason, detail_reason=getattr(plan.receipt, "detail_reason", None))
             return
@@ -1624,21 +1666,85 @@ def _run_automotion_beta_job(
             "aspect": aspect,
         }
 
+        measured_occupied: list[dict[str, float]] = []
+
         def measure(direction):
             windows = [
                 (int(a.start), int(a.end))
                 for a in direction.plan.actions
                 if getattr(a, "mode", None) != "live"
             ]
-            return packaging_html.measure_template_occupancy(
+            rows = packaging_html.measure_template_occupancy(
                 template_id,
                 base_fill,
                 windows,
                 fps=effective_fps,
                 caption_safe_rect=caption_safe_rect,
             )
+            for row in rows or ():
+                if isinstance(row, dict):
+                    for key in ("title_bounds", "caption_bounds", "occupied_rects"):
+                        for rect in row.get(key) or ():
+                            if isinstance(rect, dict):
+                                measured_occupied.append(rect)
+            return rows
 
-        prepared = plan.render(measure=measure, folder=scratch_dir / "ink_cuts")
+        # Mode 2 (transparent in-frame overlay): default on real-media fast-path when a
+        # guaranteed non-overlapping safe zone exists after measuring real template occupancy;
+        # otherwise cleanly fall back to Mode 1 (`cutaway_fullscreen`).
+        overlay_box_dict: dict[str, Any] | None = None
+        overlay_style_tokens: dict[str, Any] | None = None
+        if orig_stream is not None and orig_mp4 is not None:
+            import inspect
+            from backend.services.studio.automotion.overlay_layout import (
+                extract_framing_geometry,
+                extract_template_slot_blockers,
+                extract_template_style_tokens,
+                solve_safe_overlay_box,
+            )
+
+            has_framing_state = any(
+                _shot_states_match_scene(
+                    sc.get("shot_states"),
+                    max(0.0, float(sc["end"]) - float(sc["start"])),
+                )
+                for sc in enriched_scenes
+            )
+            face_boxes, protected_boxes = extract_framing_geometry(enriched_scenes)
+            raw_tid = raw_template_candidate or template_id
+            norm_aspect = "landscape" if aspect == "landscape" else "portrait"
+            raw_slot_blockers = (
+                extract_template_slot_blockers(raw_tid, norm_aspect)
+                if raw_tid not in _ink_render.THEMES
+                else []
+            )
+
+            def _solve_after_measure(occ_rects: list[dict[str, Any]]) -> dict[str, Any] | None:
+                nonlocal overlay_box_dict
+                solved = solve_safe_overlay_box(
+                    aspect=norm_aspect,
+                    face_boxes=face_boxes,
+                    caption_safe_rect=caption_safe_rect,
+                    occupied_rects=[*occ_rects, *protected_boxes, *raw_slot_blockers],
+                    has_framing_state=has_framing_state,
+                )
+                overlay_box_dict = solved.to_dict() if solved is not None else None
+                return overlay_box_dict
+
+            overlay_style_tokens = extract_template_style_tokens(raw_tid, norm_aspect)
+            render_params = inspect.signature(plan.render).parameters
+            if "overlay_box_solver" in render_params:
+                prepared = plan.render(
+                    measure=measure,
+                    folder=scratch_dir / "ink_cuts",
+                    render_mode="overlay_transparent",
+                    overlay_box_solver=_solve_after_measure,
+                    style_override=overlay_style_tokens,
+                )
+            else:
+                prepared = plan.render(measure=measure, folder=scratch_dir / "ink_cuts")
+        else:
+            prepared = plan.render(measure=measure, folder=scratch_dir / "ink_cuts")
         if prepared.status != "prepared" or not prepared.intervals:
             stage_timings_ms["render_ms"] = max(0, int((time.monotonic() - render_started) * 1000))
             export_receipt = {"status": prepared.status, "applied": False}
@@ -1697,10 +1803,14 @@ def _run_automotion_beta_job(
         enhanced_mp4 = studio_out / f"{enhanced_job_id}.mp4"
 
         if orig_stream is not None and orig_mp4 is not None:
+            all_overlay = bool(prepared.intervals) and all(
+                bool(getattr(iv, "overlay_mode", False)) for iv in prepared.intervals
+            )
+            effective_render_mode = "overlay_transparent" if all_overlay else "cutaway_fullscreen"
             caption_windows = [
                 (int(iv.start_frame), int(iv.end_frame))
                 for iv in prepared.intervals
-                if int(iv.end_frame) > int(iv.start_frame)
+                if int(iv.end_frame) > int(iv.start_frame) and not getattr(iv, "overlay_mode", False)
             ]
             window_overlays: dict[tuple[int, int], Path] = {}
             if draft.subtitles and caption_windows:
@@ -1741,7 +1851,8 @@ def _run_automotion_beta_job(
                 if e_frame <= s_frame:
                     continue
                 iv_video = Path(iv.video_path)
-                win_ov = window_overlays.get((s_frame, e_frame))
+                is_ov = bool(getattr(iv, "overlay_mode", False))
+                win_ov = None if is_ov else window_overlays.get((s_frame, e_frame))
                 if win_ov is not None:
                     cap_mp4 = captioned_dir / f"cut_{idx:02d}.mp4"
                     iv_video = composite_window_caption(
@@ -1759,6 +1870,7 @@ def _run_automotion_beta_job(
                         start_sec=s_frame * effective_fps_den / effective_fps_num,
                         end_sec=e_frame * effective_fps_den / effective_fps_num,
                         video_path=iv_video,
+                        overlay_mode=is_ov,
                     )
                 )
 
@@ -1780,6 +1892,8 @@ def _run_automotion_beta_job(
                 "outcome": "applied" if splice_res.applied else "fallback",
                 "reason": splice_res.reason,
                 "splice_mode": splice_res.splice_mode,
+                "render_mode": effective_render_mode,
+                **({"overlay_box": overlay_box_dict} if all_overlay and overlay_box_dict else {}),
                 **({"detail_reason": splice_res.detail_reason} if splice_res.detail_reason else {}),
                 "interval_count": len(prepared.intervals),
                 "width": splice_res.width or width,
@@ -2423,7 +2537,7 @@ def _run_progressive_automotion_batch(
                             res = orig_job.get("result") or {}
                             aspect = "landscape" if int(res.get("width") or 0) > int(res.get("height") or 0) else "portrait"
                         claimed_aspect = aspect
-                        claimed_template = _resolve_variant_template_id(variant, orig_job, aspect)
+                        claimed_template = _resolve_variant_template_id(variant, orig_job, aspect, for_mode2=True)
                         prev_enhanced = existing.get("enhanced_job_id") if isinstance(existing, dict) else None
                         variant["automotion_beta"] = {
                             "status": "running",
